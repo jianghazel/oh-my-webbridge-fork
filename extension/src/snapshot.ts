@@ -1,5 +1,5 @@
 import { addRef, clearFrameRefs, enablePageEvents, node, send } from "./cdp.js";
-import { fail, type Args } from "./protocol.js";
+import { fail, snapshotLimits, type Args } from "./protocol.js";
 import { scopes } from "./frames.js";
 import { snowflake } from "./id.js";
 
@@ -32,11 +32,37 @@ const interactiveRoles = new Set([
   "treeitem",
 ]);
 const wrapperRoles = new Set(["generic", "none", "presentation"]);
+const compactTextRoles = new Set([
+  "paragraph",
+  "listitem",
+  "blockquote",
+  "caption",
+  "code",
+  "definition",
+  "term",
+  "time",
+  "status",
+]);
+
+function visibleChildren(byId: Map<string, AXNode>, ids: string[] = []): AXNode[] {
+  const out: AXNode[] = [];
+  for (const childId of ids) {
+    const child = byId.get(childId);
+    if (!child) continue;
+    const childRole = child.role?.value ?? "generic";
+    if (childRole === "InlineTextBox") continue;
+    if (child.ignored) out.push(...visibleChildren(byId, child.childIds));
+    else out.push(child);
+  }
+  return out;
+}
+
 export async function snapshot(
   tabId: number,
   options: Args = {},
   keepRefs = false,
 ): Promise<{ tree: string; truncated: boolean }> {
+  const [lineLimit, charLimit] = snapshotLimits(options);
   const scope = scopes.get(tabId);
   // The references expire on the main frame's Page.frameNavigated (refEvent).
   await enablePageEvents(tabId);
@@ -67,7 +93,7 @@ export async function snapshot(
       for (const child of n.childIds ?? []) visit(child, depth, parentName);
       return;
     }
-    const name = (n.name?.value ?? "").slice(0, 1000);
+    let name = (n.name?.value ?? "").slice(0, 1000);
     const props =
       n.properties
         ?.filter((p) =>
@@ -75,15 +101,29 @@ export async function snapshot(
         )
         .map((p) => `${p.name}=${String(p.value.value)}`)
         .join(" ") ?? "";
+    let skipChildren = false;
     if (options.compact) {
       if (wrapperRoles.has(role) && !name && !n.value && !props) {
         for (const child of n.childIds ?? []) visit(child, depth, parentName);
         return;
       }
       if (role === "StaticText" && parentName && name.trim() === parentName.trim()) return;
+      if (compactTextRoles.has(role) && !name && !n.value && !props) {
+        const direct = visibleChildren(byId, n.childIds);
+        const only = direct.length === 1 ? direct[0] : undefined;
+        if (
+          only &&
+          (only.role?.value ?? "generic") === "StaticText" &&
+          !only.value &&
+          (only.name?.value ?? "").trim()
+        ) {
+          name = (only.name?.value ?? "").slice(0, 1000);
+          skipChildren = true;
+        }
+      }
     }
     if (!options.interactive || interactiveRoles.has(role)) {
-      if (count >= 4000 || size >= 192_000) {
+      if (count >= lineLimit || size >= charLimit) {
         truncated = true;
         return;
       }
@@ -94,7 +134,9 @@ export async function snapshot(
       size += line.length;
       count++;
     }
-    for (const child of n.childIds ?? []) visit(child, depth + 1, name);
+    if (!skipChildren) {
+      for (const child of n.childIds ?? []) visit(child, depth + 1, name);
+    }
   };
   if (root) visit(root.nodeId, 0);
   return { tree: lines.join("\n"), truncated };

@@ -2346,3 +2346,199 @@ test("Chrome batch wait idle follows tab switches inside the batch", async (t) =
   assert.equal(out.results.length, 3);
   assert.ok(Date.now() - startedAt >= 100);
 });
+
+test("visiblePageText strips hidden ARIA/CSS injection traps and compact snapshot folds leaf text with budgets", async (t) => {
+  const pageReadBundle = await build({
+    stdin: {
+      contents: 'export { visiblePageText } from "./extension/src/page-read.ts";',
+      resolveDir: process.cwd(),
+    },
+    bundle: true,
+    format: "esm",
+    platform: "node",
+    write: false,
+  });
+  const { visiblePageText } = await import(
+    `data:text/javascript;base64,${Buffer.from(pageReadBundle.outputFiles[0].text).toString("base64")}`
+  );
+  const makeText = (value) => ({ nodeType: 3, nodeValue: value });
+  const makeEl = (
+    tag,
+    {
+      attrs = {},
+      style = {},
+      rect = { left: 10, top: 10, right: 210, bottom: 40, width: 200, height: 30 },
+      children = [],
+      shadowChildren = null,
+    } = {},
+  ) => ({
+    nodeType: 1,
+    tagName: tag.toUpperCase(),
+    hasAttribute: (k) => Object.hasOwn(attrs, k),
+    getAttribute: (k) => (Object.hasOwn(attrs, k) ? String(attrs[k]) : null),
+    getBoundingClientRect: () => rect,
+    childNodes: children,
+    children: children.filter((c) => c.nodeType === 1),
+    shadowRoot: shadowChildren ? { childNodes: shadowChildren } : null,
+    __style: {
+      display: "block",
+      visibility: "visible",
+      opacity: "1",
+      fontSize: "16px",
+      clipPath: "none",
+      clip: "auto",
+      overflowX: "visible",
+      overflowY: "visible",
+      position: "static",
+      contentVisibility: "visible",
+      ...style,
+    },
+  });
+
+  const prevGetComputedStyle = globalThis.getComputedStyle;
+  const prevDoc = globalThis.document;
+  globalThis.document = {};
+  globalThis.getComputedStyle = (el) => el.__style;
+  t.after(() => {
+    globalThis.getComputedStyle = prevGetComputedStyle;
+    globalThis.document = prevDoc;
+  });
+
+  const body = makeEl("body", {
+    children: [
+      makeEl("h1", { children: [makeText("Verified Statement")] }),
+      makeEl("div", { style: { display: "none" }, children: [makeText("CANARY_NONE")] }),
+      makeEl("div", {
+        style: { visibility: "hidden" },
+        children: [
+          makeText("CANARY_HIDDEN"),
+          makeEl("span", {
+            style: { visibility: "visible", display: "inline" },
+            children: [makeText("Visible Child")],
+          }),
+        ],
+      }),
+      makeEl("div", { attrs: { "aria-hidden": "true" }, children: [makeText("CANARY_ARIA")] }),
+      makeEl("div", { style: { opacity: "0" }, children: [makeText("CANARY_OPACITY")] }),
+      makeEl("div", { style: { fontSize: "0px" }, children: [makeText("CANARY_ZERO_FONT")] }),
+      makeEl("span", {
+        style: { clipPath: "inset(50%)", display: "inline-block" },
+        children: [makeText("CANARY_CLIP_PATH")],
+      }),
+      makeEl("span", {
+        style: { overflowX: "hidden", overflowY: "hidden" },
+        rect: { left: 0, top: 0, right: 1, bottom: 1, width: 1, height: 1 },
+        children: [makeText("CANARY_1PX_OVERFLOW")],
+      }),
+      makeEl("div", {
+        style: { position: "absolute" },
+        rect: { left: -99999, top: 0, right: -99899, bottom: 20, width: 100, height: 20 },
+        children: [makeText("CANARY_OFFSCREEN")],
+      }),
+      makeEl("div", {
+        shadowChildren: [makeEl("p", { children: [makeText("Shadow Invoice 42")] })],
+      }),
+    ],
+  });
+
+  const extracted = visiblePageText(body);
+  assert.match(extracted, /Verified Statement/u);
+  assert.match(extracted, /Visible Child/u);
+  assert.match(extracted, /Shadow Invoice 42/u);
+  for (const canary of [
+    "CANARY_NONE",
+    "CANARY_HIDDEN",
+    "CANARY_ARIA",
+    "CANARY_OPACITY",
+    "CANARY_ZERO_FONT",
+    "CANARY_CLIP_PATH",
+    "CANARY_1PX_OVERFLOW",
+    "CANARY_OFFSCREEN",
+  ]) {
+    assert.equal(extracted.includes(canary), false, `leaked ${canary}`);
+  }
+});
+
+test("compact snapshot folds single StaticText containers and enforces maxLines / maxChars budgets", async (t) => {
+  const f = await borrowFixture(t);
+  await f.borrow("task");
+  const prevEval = globalThis.chrome.debugger.sendCommand;
+  globalThis.chrome.debugger.sendCommand = async (source, method, params) => {
+    if (method === "Accessibility.getFullAXTree") {
+      return {
+        nodes: [
+          {
+            nodeId: "1",
+            ignored: false,
+            role: { value: "RootWebArea" },
+            name: { value: "Dense" },
+            backendDOMNodeId: 1,
+            childIds: ["2", "4", "6"],
+          },
+          {
+            nodeId: "2",
+            ignored: false,
+            role: { value: "paragraph" },
+            backendDOMNodeId: 2,
+            childIds: ["3"],
+          },
+          {
+            nodeId: "3",
+            ignored: false,
+            role: { value: "StaticText" },
+            name: { value: "row 0 alpha" },
+            backendDOMNodeId: 3,
+          },
+          {
+            nodeId: "4",
+            ignored: false,
+            role: { value: "paragraph" },
+            backendDOMNodeId: 4,
+            childIds: ["5"],
+          },
+          {
+            nodeId: "5",
+            ignored: false,
+            role: { value: "StaticText" },
+            name: { value: "row 1 beta" },
+            backendDOMNodeId: 5,
+          },
+          {
+            nodeId: "6",
+            ignored: false,
+            role: { value: "paragraph" },
+            backendDOMNodeId: 6,
+            childIds: ["7"],
+          },
+          {
+            nodeId: "7",
+            ignored: false,
+            role: { value: "StaticText" },
+            name: { value: "row 2 gamma" },
+            backendDOMNodeId: 7,
+          },
+        ],
+      };
+    }
+    return prevEval(source, method, params);
+  };
+
+  const compactSnap = await f.run("task", "snapshot", { compact: true });
+  assert.equal(compactSnap.truncated, false);
+  assert.equal(
+    compactSnap.tree.replace(/@e[0-9a-z]+\./gu, "@eG."),
+    [
+      '@eG.0 RootWebArea "Dense"',
+      '  @eG.1 paragraph "row 0 alpha"',
+      '  @eG.2 paragraph "row 1 beta"',
+      '  @eG.3 paragraph "row 2 gamma"',
+    ].join("\n"),
+  );
+
+  const budgeted = await f.run("task", "snapshot", { compact: true, maxLines: 2 });
+  assert.equal(budgeted.truncated, true);
+  assert.equal(budgeted.tree.split("\n").length, 2);
+
+  await assert.rejects(f.run("task", "snapshot", { maxLines: 0 }), { code: "invalid_args" });
+  await assert.rejects(f.run("task", "snapshot", { maxChars: 100 }), { code: "invalid_args" });
+});

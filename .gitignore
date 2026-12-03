@@ -16,3 +16,6 @@ docs/out/
 docs/.source/
 docs/next-env.d.ts
 docs/tsconfig.tsbuildinfo
+.playwright-mcp/
+__pycache__/
+*.pyc
