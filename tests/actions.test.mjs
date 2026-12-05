@@ -2225,7 +2225,7 @@ test("compact snapshot folds single-StaticText leaf containers, inherits child b
     return origGet(id);
   };
   t.after(() => {
-    globalThis.chrome.tabs.get = origGet;
+    if (globalThis.chrome?.tabs) globalThis.chrome.tabs.get = origGet;
   });
   reply({
     "Accessibility.getFullAXTree": () => ({
