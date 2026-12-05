@@ -5,7 +5,7 @@
 // the last snapshot live in this world, keyed by a per-snapshot generation: a
 // replaced document takes them along, and a page restored from the
 // back-forward cache drops them.
-import { snowflake } from "../id.js";
+import { snapshotGeneration } from "../id.js";
 import { readChunk, readRange, visiblePageText } from "../page-read.js";
 import { resolveElements } from "../locators.js";
 import { fail, fault, idleWindow, snapshotLimits, stringArg, type Json } from "../protocol.js";
@@ -248,6 +248,7 @@ const keyCodes = new Map([
   ["a", 65],
 ]);
 
+const wrapperRoles = new Set(["generic", "none", "presentation"]);
 const compactTextRoles = new Set([
   "paragraph",
   "listitem",
@@ -582,7 +583,7 @@ function walkTree(
       const name = accessibleName(node, role);
       const collapsedWrapper =
         compact &&
-        role === "generic" &&
+        wrapperRoles.has(role) &&
         !name &&
         valueOf(node, role) === undefined &&
         !propsOf(node, role);
@@ -836,7 +837,7 @@ function snapshot(args: PageArgs, keepRefs = false): { tree: string; truncated: 
   const root = args.selector ? located(args.selector)[0] : undefined;
   if (args.selector && !root) fail("element_missing", "snapshot root not found");
   if (!args.selector && !keepRefs) clearRefs();
-  generation = snowflake();
+  generation = snapshotGeneration();
   const lines: string[] = [];
   let size = 0;
   let truncated = false;

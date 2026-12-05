@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"sync"
@@ -969,5 +970,32 @@ func TestPageCDPForwardsEarlyEventsAndLargeCommands(t *testing.T) {
 	evaluate(2, strings.Repeat("x", 3<<20))
 	if want := fmt.Sprintf("response 2 with %d bytes", 3<<20); got[len(got)-1] != want {
 		t.Fatalf("client received %q, want %s", got, want)
+	}
+}
+
+func TestValidSessionParityAndJsonOutContentLength(t *testing.T) {
+	ref := regexp.MustCompile(`^[\pL\pN_.-]{1,96}$`)
+	samples := []string{
+		"",
+		"task-1_alpha.2",
+		strings.Repeat("a", 96),
+		strings.Repeat("a", 97),
+		"会话_01-β",
+		strings.Repeat("测", 96),
+		strings.Repeat("测", 97),
+		"bad space",
+		"slash/name",
+		string([]byte{'a', 0xff, 'b'}),
+	}
+	for _, sample := range samples {
+		if got, want := validSession(sample), ref.MatchString(sample); got != want {
+			t.Fatalf("validSession(%q) = %v, want %v", sample, got, want)
+		}
+	}
+
+	rec := httptest.NewRecorder()
+	jsonOut(rec, 200, Reply{ID: "k70", Result: json.RawMessage(`{"ok":true}`)})
+	if got := rec.Header().Get("Content-Length"); got == "" || got != fmt.Sprintf("%d", rec.Body.Len()) {
+		t.Fatalf("Content-Length = %q, body len = %d", got, rec.Body.Len())
 	}
 }

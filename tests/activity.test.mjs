@@ -7,7 +7,19 @@ import { build } from "esbuild";
 // chrome API. Session 'task' owns tab 7, so the layer follows that tab. Each
 // paint records whether it hid the layer and whether a capture was running.
 async function activity(t, name) {
-  const noopEvent = () => ({ addListener() {} });
+  const makeEvent = () => {
+    const listeners = [];
+    return {
+      addListener(fn) {
+        listeners.push(fn);
+      },
+      fire(...args) {
+        for (const fn of listeners) fn(...args);
+      },
+    };
+  };
+  const sessionWrites = [];
+  const onUpdated = makeEvent();
   const originalChrome = globalThis.chrome;
   const originalFetch = globalThis.fetch;
   globalThis.chrome = {
@@ -15,14 +27,16 @@ async function activity(t, name) {
       local: { get: async () => ({}) },
       session: {
         get: async () => ({ sessions: { task: { tabs: [7], borrowed: [], title: "task" } } }),
-        set: async () => {},
+        set: async (payload) => {
+          sessionWrites.push(payload);
+        },
       },
-      onChanged: noopEvent(),
+      onChanged: makeEvent(),
     },
     i18n: { getUILanguage: () => "en" },
     runtime: { getURL: (path) => `chrome-extension://omw/${path}` },
-    tabs: { onUpdated: noopEvent() },
-    alarms: { onAlarm: noopEvent(), create: async () => {} },
+    tabs: { onUpdated },
+    alarms: { onAlarm: makeEvent(), create: async () => {} },
   };
   globalThis.fetch = async () => new Response(new Uint8Array([137, 80, 78, 71]));
   t.after(() => {
@@ -46,8 +60,11 @@ async function activity(t, name) {
   );
   const paints = [];
   const captures = { running: 0 };
+  let painterReady = true;
   module.startActivity(async (tabId, state) => {
+    if (!painterReady) return false;
     paints.push({ tabId, hidden: state.hidden === true, capturing: captures.running > 0 });
+    return true;
   });
   await module.initSessions(async () => {});
   await flush();
@@ -62,7 +79,16 @@ async function activity(t, name) {
     });
     return { end: () => done.resolve(), running };
   };
-  return { module, paints, capture };
+  return {
+    module,
+    paints,
+    capture,
+    sessionWrites,
+    onUpdated,
+    setPainterReady: (ready) => {
+      painterReady = ready;
+    },
+  };
 }
 // Lets the worker's promise chains run to completion.
 async function flush() {
@@ -105,4 +131,47 @@ test("overlapping captures keep the layer hidden until the last one ends", async
   await second.running;
   await flush();
   assert.deepEqual(paints.at(-1), { tabId: 7, hidden: false, capturing: false });
+});
+
+test("concurrent and consecutive non-element actions deduplicate unchanged paints and storage writes", async (t) => {
+  mock.timers.enable({ apis: ["setTimeout", "Date"] });
+  t.after(() => mock.timers.reset());
+  const { module, paints, sessionWrites, onUpdated, setPainterReady } = await activity(t, "dedup");
+  const basePaints = paints.length;
+  const baseWrites = sessionWrites.length;
+
+  for (let i = 0; i < 16; i++) {
+    module.actionStarted(7, "evaluate");
+  }
+  await flush();
+  assert.equal(paints.length - basePaints, 1, "16 concurrent evaluates emit one busy paint");
+  assert.equal(sessionWrites.length - baseWrites, 1, "unchanged busy controls write once");
+
+  for (let i = 0; i < 16; i++) {
+    module.actionFinished(7);
+  }
+  // Consecutive action inside the 600 ms settle window keeps the same busy visual state.
+  module.actionStarted(7, "read_page");
+  await flush();
+  assert.equal(paints.length - basePaints, 1, "consecutive read_page within settle skips repaint");
+  assert.equal(sessionWrites.length - baseWrites, 1, "busy controls stay deduplicated");
+  module.actionFinished(7);
+
+  // A finished navigation clears cached state and repaints the new document.
+  onUpdated.fire(7, { status: "complete" });
+  await flush();
+  assert.equal(paints.length - basePaints, 2, "tab navigation complete forces a fresh paint");
+
+  // Unattached debugger paint (returns false) does not poison the cache.
+  onUpdated.fire(7, { status: "complete" });
+  setPainterReady(false);
+  module.actionStarted(7, "evaluate");
+  await flush();
+  const afterUnattached = paints.length;
+  setPainterReady(true);
+  module.actionStarted(7, "evaluate");
+  await flush();
+  assert.equal(paints.length, afterUnattached + 1, "subsequent call paints once debugger attaches");
+  module.actionFinished(7);
+  module.actionFinished(7);
 });

@@ -2347,20 +2347,18 @@ test("Chrome batch wait idle follows tab switches inside the batch", async (t) =
   assert.ok(Date.now() - startedAt >= 100);
 });
 
-test("visiblePageText strips hidden ARIA/CSS injection traps and compact snapshot folds leaf text with budgets", async (t) => {
-  const pageReadBundle = await build({
-    stdin: {
-      contents: 'export { visiblePageText } from "./extension/src/page-read.ts";',
-      resolveDir: process.cwd(),
-    },
+test("visiblePageText strips hidden CSS and ARIA traps without querying geometry on static blocks", async (t) => {
+  const { build } = await import("esbuild");
+  const built = await build({
+    entryPoints: ["extension/src/page-read.ts"],
     bundle: true,
-    format: "esm",
-    platform: "node",
     write: false,
+    format: "esm",
   });
   const { visiblePageText } = await import(
-    `data:text/javascript;base64,${Buffer.from(pageReadBundle.outputFiles[0].text).toString("base64")}`
+    `data:text/javascript;base64,${Buffer.from(built.outputFiles[0].text).toString("base64")}`
   );
+  let rectReads = 0;
   const makeText = (value) => ({ nodeType: 3, nodeValue: value });
   const makeEl = (
     tag,
@@ -2376,7 +2374,10 @@ test("visiblePageText strips hidden ARIA/CSS injection traps and compact snapsho
     tagName: tag.toUpperCase(),
     hasAttribute: (k) => Object.hasOwn(attrs, k),
     getAttribute: (k) => (Object.hasOwn(attrs, k) ? String(attrs[k]) : null),
-    getBoundingClientRect: () => rect,
+    getBoundingClientRect: () => {
+      rectReads++;
+      return rect;
+    },
     childNodes: children,
     children: children.filter((c) => c.nodeType === 1),
     shadowRoot: shadowChildren ? { childNodes: shadowChildren } : null,
@@ -2404,9 +2405,12 @@ test("visiblePageText strips hidden ARIA/CSS injection traps and compact snapsho
     globalThis.document = prevDoc;
   });
 
+  const staticParagraphs = Array.from({ length: 50 }, (_, i) =>
+    makeEl("p", { children: [makeText(`Paragraph ${i}`)] }),
+  );
   const body = makeEl("body", {
     children: [
-      makeEl("h1", { children: [makeText("Verified Statement")] }),
+      ...staticParagraphs,
       makeEl("div", { style: { display: "none" }, children: [makeText("CANARY_NONE")] }),
       makeEl("div", {
         style: { visibility: "hidden" },
@@ -2442,7 +2446,8 @@ test("visiblePageText strips hidden ARIA/CSS injection traps and compact snapsho
   });
 
   const extracted = visiblePageText(body);
-  assert.match(extracted, /Verified Statement/u);
+  assert.equal(rectReads, 3, "only clipped/positioned traps trigger getBoundingClientRect()");
+  assert.match(extracted, /Paragraph 49/u);
   assert.match(extracted, /Visible Child/u);
   assert.match(extracted, /Shadow Invoice 42/u);
   for (const canary of [
@@ -2459,86 +2464,100 @@ test("visiblePageText strips hidden ARIA/CSS injection traps and compact snapsho
   }
 });
 
-test("compact snapshot folds single StaticText containers and enforces maxLines / maxChars budgets", async (t) => {
+test("compact snapshot folds single-StaticText leaf containers, enforces maxLines/maxChars, and reuses tab metadata", async (t) => {
   const f = await borrowFixture(t);
   await f.borrow("task");
-  const prevEval = globalThis.chrome.debugger.sendCommand;
-  globalThis.chrome.debugger.sendCommand = async (source, method, params) => {
-    if (method === "Accessibility.getFullAXTree") {
-      return {
-        nodes: [
-          {
-            nodeId: "1",
-            ignored: false,
-            role: { value: "RootWebArea" },
-            name: { value: "Dense" },
-            backendDOMNodeId: 1,
-            childIds: ["2", "4", "6"],
-          },
-          {
-            nodeId: "2",
-            ignored: false,
-            role: { value: "paragraph" },
-            backendDOMNodeId: 2,
-            childIds: ["3"],
-          },
-          {
-            nodeId: "3",
-            ignored: false,
-            role: { value: "StaticText" },
-            name: { value: "row 0 alpha" },
-            backendDOMNodeId: 3,
-          },
-          {
-            nodeId: "4",
-            ignored: false,
-            role: { value: "paragraph" },
-            backendDOMNodeId: 4,
-            childIds: ["5"],
-          },
-          {
-            nodeId: "5",
-            ignored: false,
-            role: { value: "StaticText" },
-            name: { value: "row 1 beta" },
-            backendDOMNodeId: 5,
-          },
-          {
-            nodeId: "6",
-            ignored: false,
-            role: { value: "paragraph" },
-            backendDOMNodeId: 6,
-            childIds: ["7"],
-          },
-          {
-            nodeId: "7",
-            ignored: false,
-            role: { value: "StaticText" },
-            name: { value: "row 2 gamma" },
-            backendDOMNodeId: 7,
-          },
-        ],
-      };
-    }
-    return prevEval(source, method, params);
+  let tabGets = 0;
+  const origGet = globalThis.chrome.tabs.get;
+  globalThis.chrome.tabs.get = async (id) => {
+    tabGets++;
+    return origGet(id);
   };
+  reply({
+    "Accessibility.getFullAXTree": () => ({
+      nodes: [
+        {
+          nodeId: "1",
+          ignored: false,
+          role: { value: "RootWebArea" },
+          name: { value: "Doc" },
+          backendDOMNodeId: 1,
+          childIds: ["2", "4"],
+        },
+        {
+          nodeId: "2",
+          ignored: false,
+          role: { value: "paragraph" },
+          backendDOMNodeId: 2,
+          childIds: ["3"],
+        },
+        {
+          nodeId: "3",
+          ignored: false,
+          role: { value: "StaticText" },
+          name: { value: "Row 0" },
+          backendDOMNodeId: 3,
+        },
+        {
+          nodeId: "4",
+          ignored: false,
+          role: { value: "listitem" },
+          backendDOMNodeId: 4,
+          childIds: ["5"],
+        },
+        {
+          nodeId: "5",
+          ignored: false,
+          role: { value: "StaticText" },
+          name: { value: "Item A" },
+          backendDOMNodeId: 5,
+        },
+      ],
+    }),
+  });
+  const snap = await f.run("task", "snapshot", { compact: true });
+  assert.equal(tabGets, 1, "snapshot reuses the tab already fetched by tabFor");
+  assert.equal(snap.truncated, false);
+  const lines = snap.tree.split("\n");
+  assert.equal(lines.length, 3);
+  assert.match(lines[1], /^  @e[0-9a-z]{3,}\.1 paragraph "Row 0"$/u);
+  assert.match(lines[2], /^  @e[0-9a-z]{3,}\.2 listitem "Item A"$/u);
 
-  const compactSnap = await f.run("task", "snapshot", { compact: true });
-  assert.equal(compactSnap.truncated, false);
-  assert.equal(
-    compactSnap.tree.replace(/@e[0-9a-z]+\./gu, "@eG."),
-    [
-      '@eG.0 RootWebArea "Dense"',
-      '  @eG.1 paragraph "row 0 alpha"',
-      '  @eG.2 paragraph "row 1 beta"',
-      '  @eG.3 paragraph "row 2 gamma"',
-    ].join("\n"),
-  );
-
-  const budgeted = await f.run("task", "snapshot", { compact: true, maxLines: 2 });
-  assert.equal(budgeted.truncated, true);
-  assert.equal(budgeted.tree.split("\n").length, 2);
+  const capped = await f.run("task", "snapshot", { compact: true, maxLines: 2 });
+  assert.equal(capped.truncated, true);
+  assert.equal(capped.tree.split("\n").length, 2);
 
   await assert.rejects(f.run("task", "snapshot", { maxLines: 0 }), { code: "invalid_args" });
   await assert.rejects(f.run("task", "snapshot", { maxChars: 100 }), { code: "invalid_args" });
+});
+
+test("CSS fill and click resolve objectId directly without redundant DOM.describeNode or DOM.resolveNode hops", async (t) => {
+  const f = await borrowFixture(t);
+  await f.borrow("task");
+  const seen = [];
+  const origSend = globalThis.chrome.debugger.sendCommand;
+  globalThis.chrome.debugger.sendCommand = async (source, method, params) => {
+    seen.push(method);
+    if (method === "Runtime.evaluate") return { result: { type: "object", objectId: "css-obj-1" } };
+    if (method === "Runtime.callFunctionOn") {
+      if (params.functionDeclaration.includes("elementFromPoint")) {
+        return { result: { type: "boolean", value: true } };
+      }
+      return { result: { type: "object", value: { x: 10, y: 20, width: 100, height: 30 } } };
+    }
+    if (method === "DOM.getContentQuads") {
+      assert.equal(params.objectId, "css-obj-1");
+      return { quads: [[10, 20, 110, 20, 110, 50, 10, 50]] };
+    }
+    return origSend(source, method, params);
+  };
+  await f.run("task", "fill", { selector: "#name", value: "Ada" });
+  await f.run("task", "click", { selector: "#submit" });
+  assert.equal(seen.includes("DOM.describeNode"), false, "CSS locator avoids DOM.describeNode");
+  assert.equal(seen.includes("DOM.resolveNode"), false, "CSS locator avoids DOM.resolveNode");
+  assert.equal(
+    seen.filter((m) => m === "Runtime.evaluate").length,
+    2,
+    "one Runtime.evaluate locate for fill and one for click",
+  );
 });

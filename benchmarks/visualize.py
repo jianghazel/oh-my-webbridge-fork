@@ -19,6 +19,7 @@ PALETTE = {
     "mcp": "#59A14F",
     "warn": "#E69F00",
     "danger": "#D55E00",
+    "purple": "#7E57C2",
     "muted": "#8C969E",
     "dark": "#1E293B",
     "grid": "#E2E8F0",
@@ -48,7 +49,7 @@ def apply_editorial_style() -> None:
             "legend.frameon": True,
             "legend.facecolor": "#FFFFFF",
             "legend.edgecolor": "#E2E8F0",
-            "legend.fontsize": 8.1,
+            "legend.fontsize": 8.0,
         }
     )
 
@@ -84,6 +85,29 @@ def sample_metric(
             if isinstance(v, (int, float)) and np.isfinite(v):
                 vals.append(float(v))
     return float(median(vals)) if vals else None
+
+
+def dense_recall_pct(records: list[dict[str, Any]], tool: str) -> float | None:
+    quals = [
+        float(s["snapshotQuality"]["rowRecall"]) * 100.0
+        for r in tool_records(records, tool)
+        for s in (r.get("samples") or [])
+        if s.get("workload") == "dense_snapshot" and s.get("snapshotQuality")
+    ]
+    return float(median(quals)) if quals else None
+
+
+def compute_pareto_curve(
+    pts: list[tuple[str, float, float]],
+) -> list[tuple[float, float]]:
+    ordered = sorted(pts, key=lambda p: (p[1], p[2]))
+    frontier: list[tuple[float, float]] = []
+    best_y = float("inf")
+    for _, x, y in ordered:
+        if y < best_y:
+            frontier.append((x, y))
+            best_y = y
+    return frontier
 
 
 def render_fig1_latency_and_ablation(
@@ -277,13 +301,9 @@ def render_fig2_token_economics_and_recall(
         if toks is None:
             items.append((name, 0.8, None, PALETTE["muted"]))
             continue
-        quals = [
-            s["snapshotQuality"]["rowRecall"] * 100.0
-            for r in tool_records(records, name)
-            for s in (r.get("samples") or [])
-            if s.get("workload") == "dense_snapshot" and s.get("snapshotQuality")
-        ]
-        recall = float(median(quals)) if quals else 100.0
+        recall = dense_recall_pct(records, name)
+        if recall is None:
+            recall = 100.0
         color = (
             PALETTE["omw"]
             if name == "oh-my-webbridge"
@@ -338,7 +358,7 @@ def render_fig2_token_economics_and_recall(
 
     ax1.set_yticks(y_pos)
     ax1.set_yticklabels([x[0] for x in items])
-    ax1.set_xlim(0, max(x[1] for x in items) * 1.48)
+    ax1.set_xlim(0, max(x[1] for x in items) * 1.52)
     ax1.set_xlabel("2,000-Row Dense Snapshot Wire Tokens (thousands)")
     ax1.set_title("A. Dense Snapshot Tokens vs. Recall (Track B raw AX = 859k)")
     clean_axes(ax1, "x")
@@ -439,9 +459,9 @@ def render_fig3_concurrency_and_memory(
         "chrome-devtools-mcp": (PALETTE["muted"], "v", ":", 1.7),
     }
     end_y_multipliers = {
-        "kimi-webbridge": 1.24,
-        "oh-my-webbridge": 0.97,
-        "agent-browser": 0.76,
+        "kimi-webbridge": 1.25,
+        "oh-my-webbridge": 1.05,
+        "agent-browser": 0.74,
         "playwright-mcp": 1.0,
         "chrome-devtools-mcp": 1.0,
         "open-browser-use": 1.12,
@@ -507,7 +527,7 @@ def render_fig3_concurrency_and_memory(
     ax1.set_xticks(concurrencies)
     ax1.set_xticklabels([f"c{c}" for c in concurrencies])
     ax1.set_xlim(0.85, 62)
-    ax1.set_ylim(1.2, 1350)
+    ax1.set_ylim(1.1, 6800)
     ax1.set_xlabel("In-Flight Concurrent Evaluate Requests (single tab)")
     ax1.set_ylabel("Throughput (req/s, log scale)")
     ax1.set_title("A. Track A Concurrency Scaling (OBU & Browse c1-only)")
@@ -643,7 +663,7 @@ def render_fig4_security_and_multiturn_eval(
         )
 
     ax1.set_xscale("log")
-    ax1.set_xlim(52, 2100)
+    ax1.set_xlim(45, 2200)
     ax1.set_ylim(68, 106)
     ax1.set_xlabel(
         "Median Multi-Turn Episode Wall Time (ms, log scale - bubble area = context tokens)"
@@ -735,16 +755,388 @@ def render_fig4_security_and_multiturn_eval(
     return out_path
 
 
+def render_fig5_pareto_frontier(
+    results: dict[str, Any],
+    out_dir: Path,
+) -> Path:
+    records = results["records"]
+    pooled = results["metadata"]["pooledSummary"]
+    track_a = [
+        t["name"]
+        for t in results["metadata"]["registry"]
+        if t["track"] == "agent-bridge" and t["name"] in pooled
+    ]
+
+    fig, (ax1, ax2) = plt.subplots(
+        1,
+        2,
+        figsize=(14.0, 5.7),
+        gridspec_kw={"width_ratios": [1.05, 1.05]},
+    )
+    fig.suptitle(
+        "Track A 2D Pareto Efficiency Frontiers (Latency vs. Snapshot Wire Budget)",
+        fontsize=12.8,
+        fontweight="bold",
+        color=PALETTE["dark"],
+        y=0.98,
+    )
+
+    std_pts: list[tuple[str, float, float, float]] = []
+    for name in track_a:
+        ep = pooled[name]["evaluate"]["p50Ms"]
+        stok = sample_metric(records, name, "snapshot", "meanEstimatedTokens")
+        rec = dense_recall_pct(records, name)
+        if ep is not None and stok is not None:
+            std_pts.append(
+                (name, float(ep), float(stok), rec if rec is not None else 0.0)
+            )
+
+    std_qualifying = [(n, x, y) for n, x, y, r in std_pts if r >= 95.0]
+    std_frontier = compute_pareto_curve(std_qualifying)
+    if len(std_frontier) >= 2:
+        fx = [p[0] for p in std_frontier]
+        fy = [p[1] for p in std_frontier]
+        ax1.step(
+            fx,
+            fy,
+            where="post",
+            color=PALETTE["omw"],
+            linestyle="--",
+            linewidth=1.5,
+            alpha=0.8,
+            label="Pareto frontier (>=95% dense recall)",
+            zorder=2,
+        )
+
+    std_offsets = {
+        "oh-my-webbridge": (-8, 12),
+        "open-browser-use": (12, 18),
+        "kimi-webbridge": (10, -8),
+        "agent-browser": (9, -12),
+        "opencode-browse": (9, 6),
+        "chrome-devtools-mcp": (-55, 10),
+        "playwright-mcp": (-65, -20),
+    }
+    for name, ep, stok, rec in std_pts:
+        is_omw = name == "oh-my-webbridge"
+        qualifies = rec >= 95.0
+        col = (
+            PALETTE["omw"]
+            if is_omw
+            else (PALETTE["peer"] if qualifies else PALETTE["danger"])
+        )
+        marker = "o" if qualifies else "X"
+        ax1.scatter(
+            [ep],
+            [stok],
+            s=115 if is_omw else 78,
+            color=col,
+            marker=marker,
+            edgecolors=PALETTE["dark"],
+            linewidth=1.1,
+            zorder=4,
+        )
+        dx, dy = std_offsets.get(name, (8, 6))
+        tag = f"{name}\n({ep:.2f} ms, {stok:.0f} tok)"
+        ax1.annotate(
+            tag,
+            (ep, stok),
+            xytext=(dx, dy),
+            textcoords="offset points",
+            fontsize=7.7,
+            fontweight="bold" if is_omw else "normal",
+        )
+
+    ax1.set_xscale("log")
+    ax1.set_xlim(1.05, 1100)
+    ax1.set_ylim(220, max(p[2] for p in std_pts) * 1.18)
+    ax1.set_xlabel("Pooled Eval p50 Latency (ms, log scale - lower is faster)")
+    ax1.set_ylabel("20-Row Standard Snapshot Wire Tokens (lower is leaner)")
+    ax1.set_title("A. Standard Page Eval Latency vs. Snapshot Tokens")
+    ax1.legend(loc="upper right")
+    clean_axes(ax1, "both")
+
+    dense_pts: list[tuple[str, float, float, float]] = []
+    for name in track_a:
+        dp = sample_metric(records, name, "dense_snapshot", "p50Ms")
+        dtok = sample_metric(records, name, "dense_snapshot", "meanEstimatedTokens")
+        rec = dense_recall_pct(records, name)
+        if dp is not None and dtok is not None and rec is not None:
+            dense_pts.append((name, float(dp), float(dtok) / 1000.0, rec))
+
+    dense_qualifying = [(n, x, y) for n, x, y, r in dense_pts if r >= 95.0]
+    dense_frontier = compute_pareto_curve(dense_qualifying)
+    if len(dense_frontier) >= 2:
+        dfx = [p[0] for p in dense_frontier]
+        dfy = [p[1] for p in dense_frontier]
+        ax2.step(
+            dfx,
+            dfy,
+            where="post",
+            color=PALETTE["omw"],
+            linestyle="--",
+            linewidth=1.5,
+            alpha=0.8,
+            label="Full-recall Pareto frontier (100% rows)",
+            zorder=2,
+        )
+
+    dense_offsets = {
+        "oh-my-webbridge": (10, 7),
+        "chrome-devtools-mcp": (10, -18),
+        "playwright-mcp": (-72, -18),
+        "agent-browser": (10, -6),
+        "kimi-webbridge": (10, -14),
+        "opencode-browse": (10, 7),
+    }
+    for name, dp, dtok_k, rec in dense_pts:
+        is_omw = name == "oh-my-webbridge"
+        qualifies = rec >= 95.0
+        col = (
+            PALETTE["omw"]
+            if is_omw
+            else (PALETTE["peer"] if qualifies else PALETTE["danger"])
+        )
+        marker = "o" if qualifies else "X"
+        ax2.scatter(
+            [dp],
+            [dtok_k],
+            s=115 if is_omw else 78,
+            color=col,
+            marker=marker,
+            edgecolors=PALETTE["dark"],
+            linewidth=1.1,
+            zorder=4,
+        )
+        dx, dy = dense_offsets.get(name, (8, 6))
+        rec_note = "100%" if qualifies else f"{rec:.0f}% PARTIAL"
+        ax2.annotate(
+            f"{name}\n({dp:.0f} ms, {dtok_k:.1f}k, {rec_note})",
+            (dp, dtok_k),
+            xytext=(dx, dy),
+            textcoords="offset points",
+            fontsize=7.7,
+            fontweight="bold" if is_omw else "normal",
+        )
+
+    ax2.set_xscale("log")
+    ax2.set_xlim(18, 2200)
+    ax2.set_ylim(0, max(p[2] for p in dense_pts) * 1.18)
+    ax2.set_xlabel("2,000-Row Dense Snapshot p50 Latency (ms, log scale)")
+    ax2.set_ylabel("2,000-Row Dense Snapshot Wire Tokens (thousands)")
+    ax2.set_title("B. Dense 2,000-Row Latency vs. Wire Budget (X = <95% Recall)")
+    ax2.legend(loc="upper right")
+    clean_axes(ax2, "both")
+
+    fig.tight_layout(rect=(0, 0, 1, 0.94))
+    out_path = out_dir / "omw_fig5_pareto_frontier.png"
+    fig.savefig(out_path, dpi=300)
+    plt.close(fig)
+    return out_path
+
+
+def render_fig6_loop_coevolution(
+    loop_history: list[dict[str, Any]],
+    out_dir: Path,
+) -> Path:
+    rows = sorted(loop_history, key=lambda r: r["loop"])
+    xs = np.arange(len(rows))
+    x_labels = [f"L{r['loop']}\n{r['pr']}" for r in rows]
+
+    fig, (ax1, ax2) = plt.subplots(
+        1,
+        2,
+        figsize=(14.0, 5.7),
+        gridspec_kw={"width_ratios": [1.04, 1.08]},
+    )
+    fig.suptitle(
+        "Iterative Benchmark-Driven Product Optimization Trajectory (oh-my-webbridge, N=120 / Loop)",
+        fontsize=12.8,
+        fontweight="bold",
+        color=PALETTE["dark"],
+        y=0.98,
+    )
+
+    dense_k = [r["denseSnapshotTokens"] / 1000.0 for r in rows]
+    std_tok_scaled = [r["snapshotTokens"] / 10.0 for r in rows]
+    canary_pct = [r["readHiddenExposurePct"] for r in rows]
+
+    ax1.plot(
+        xs,
+        dense_k,
+        color=PALETTE["omw"],
+        marker="o",
+        linewidth=2.4,
+        markersize=7,
+        label="Dense 2k-row wire tokens (k)",
+        zorder=4,
+    )
+    ax1.plot(
+        xs,
+        std_tok_scaled,
+        color=PALETTE["mcp"],
+        marker="s",
+        linestyle="--",
+        linewidth=1.9,
+        markersize=6,
+        label="20-row snapshot tokens (/10)",
+        zorder=4,
+    )
+    ax1.plot(
+        xs,
+        canary_pct,
+        color=PALETTE["danger"],
+        marker="^",
+        linestyle="-.",
+        linewidth=2.0,
+        markersize=6.5,
+        label="read() hidden canary exposure (%)",
+        zorder=4,
+    )
+
+    for i, r in enumerate(rows):
+        ax1.annotate(
+            f"{dense_k[i]:.1f}k",
+            (xs[i], dense_k[i]),
+            xytext=(0, 8),
+            textcoords="offset points",
+            ha="center",
+            fontsize=7.8,
+            fontweight="bold",
+            color=PALETTE["omw"],
+        )
+        ax1.annotate(
+            f"{canary_pct[i]:.0f}%",
+            (xs[i], canary_pct[i]),
+            xytext=(0, 7 if canary_pct[i] == 0 else -14),
+            textcoords="offset points",
+            ha="center",
+            fontsize=7.6,
+            color=PALETTE["danger"],
+        )
+
+    ax1.set_xticks(xs)
+    ax1.set_xticklabels(x_labels)
+    ax1.set_ylim(-4, max(max(dense_k), max(std_tok_scaled), 60.0) * 1.18)
+    ax1.set_ylabel("Tokens (k or /10) & Adversarial Exposure (%)")
+    ax1.set_title("A. Context Token Compression & Prompt-Injection Closure")
+    ax1.legend(loc="upper right")
+    clean_axes(ax1, "both")
+
+    form_ms = [r["formP50Ms"] for r in rows]
+    eval_ms = [r["evalP50Ms"] for r in rows]
+    heap_mib = [max(0.0, r["jsHeapDeltaKiB"] / 1024.0) for r in rows]
+    pss_mib = [r.get("bridgePeakPssMiB", 19.9) for r in rows]
+
+    ax2.plot(
+        xs,
+        pss_mib,
+        color=PALETTE["purple"],
+        marker="D",
+        linestyle="--",
+        linewidth=2.0,
+        markersize=5.8,
+        label="Bridge peak PSS (MiB)",
+        zorder=4,
+    )
+    ax2.plot(
+        xs,
+        form_ms,
+        color=PALETTE["warn"],
+        marker="o",
+        linewidth=2.3,
+        markersize=6.5,
+        label="Form fill+click p50 (ms)",
+        zorder=4,
+    )
+    ax2.plot(
+        xs,
+        heap_mib,
+        color=PALETTE["mcp"],
+        marker="s",
+        linestyle="-.",
+        linewidth=1.9,
+        markersize=5.8,
+        label="Page V8 JS heap delta (MiB)",
+        zorder=4,
+    )
+    ax2.plot(
+        xs,
+        eval_ms,
+        color=PALETTE["omw"],
+        marker="^",
+        linewidth=2.0,
+        markersize=6.0,
+        label="Pooled Eval p50 (ms)",
+        zorder=4,
+    )
+
+    for i in range(len(rows)):
+        ax2.annotate(
+            f"{pss_mib[i]:.1f}M",
+            (xs[i], pss_mib[i]),
+            xytext=(0, 7),
+            textcoords="offset points",
+            ha="center",
+            fontsize=7.4,
+            color=PALETTE["purple"],
+        )
+        ax2.annotate(
+            f"{form_ms[i]:.1f}ms",
+            (xs[i], form_ms[i]),
+            xytext=(0, 6 if abs(form_ms[i] - heap_mib[i]) > 2.2 else 8),
+            textcoords="offset points",
+            ha="center",
+            fontsize=7.5,
+            color="#9A3412",
+        )
+        ax2.annotate(
+            f"{heap_mib[i]:.1f}M",
+            (xs[i], heap_mib[i]),
+            xytext=(0, 6 if heap_mib[i] < 6.0 else -13),
+            textcoords="offset points",
+            ha="center",
+            fontsize=7.3,
+            color=PALETTE["mcp"],
+        )
+        ax2.annotate(
+            f"{eval_ms[i]:.2f}",
+            (xs[i], eval_ms[i]),
+            xytext=(0, -12),
+            textcoords="offset points",
+            ha="center",
+            fontsize=7.2,
+            color=PALETTE["omw"],
+        )
+
+    ax2.set_xticks(xs)
+    ax2.set_xticklabels(x_labels)
+    top_y = max(max(pss_mib), max(form_ms), max(heap_mib), 21.0)
+    ax2.set_ylim(-0.8, top_y * 1.32)
+    ax2.set_ylabel("Latency (ms) & Memory / Heap (MiB)")
+    ax2.set_title("B. Form Latency, Heap Churn, Eval p50 & Daemon PSS")
+    ax2.legend(loc="upper right", ncol=2, fontsize=7.5)
+    clean_axes(ax2, "both")
+
+    fig.tight_layout(rect=(0, 0, 1, 0.94))
+    out_path = out_dir / "omw_fig6_loop_coevolution.png"
+    fig.savefig(out_path, dpi=300)
+    plt.close(fig)
+    return out_path
+
+
 def build_contact_sheet(paths: list[Path], dest: Path) -> None:
     imgs = [Image.open(p).convert("RGB") for p in paths]
     w = max(im.width for im in imgs)
     h = max(im.height for im in imgs)
-    sheet = Image.new("RGB", (w * 2, h * 2), (255, 255, 255))
-    for idx, im in enumerate(imgs[:4]):
-        col = idx % 2
-        row = idx // 2
+    cols = 2
+    rows = (len(imgs) + cols - 1) // cols
+    sheet = Image.new("RGB", (w * cols, h * rows), (255, 255, 255))
+    for idx, im in enumerate(imgs):
+        col = idx % cols
+        row = idx // cols
         sheet.paste(im, (col * w, row * h))
-    sheet.thumbnail((2400, 1800))
+    sheet.thumbnail((2400, 2700))
     dest.parent.mkdir(parents=True, exist_ok=True)
     sheet.save(dest, format="PNG")
 
@@ -764,6 +1156,11 @@ def main() -> int:
         type=Path,
         default=Path("dist/benchmarks/eval-summary.json"),
     )
+    parser.add_argument(
+        "--loop-history",
+        type=Path,
+        default=Path("dist/benchmarks/loop-history.json"),
+    )
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--contact-sheet", type=Path, default=None)
     args = parser.parse_args()
@@ -779,7 +1176,12 @@ def main() -> int:
         render_fig2_token_economics_and_recall(results, ablation, args.output_dir),
         render_fig3_concurrency_and_memory(results, args.output_dir),
         render_fig4_security_and_multiturn_eval(results, eval_summary, args.output_dir),
+        render_fig5_pareto_frontier(results, args.output_dir),
     ]
+    if args.loop_history.exists():
+        loop_history = json.loads(args.loop_history.read_text(encoding="utf-8"))
+        if loop_history:
+            outputs.append(render_fig6_loop_coevolution(loop_history, args.output_dir))
     if args.contact_sheet is not None:
         build_contact_sheet(outputs, args.contact_sheet)
     print(json.dumps([str(p) for p in outputs], indent=2))

@@ -1,7 +1,7 @@
 import { addRef, clearFrameRefs, enablePageEvents, node, send } from "./cdp.js";
 import { fail, snapshotLimits, type Args } from "./protocol.js";
 import { scopes } from "./frames.js";
-import { snowflake } from "./id.js";
+import { snapshotGeneration } from "./id.js";
 
 type AXNode = {
   nodeId: string;
@@ -78,7 +78,7 @@ export async function snapshot(
   if (selected && !root)
     fail("element_missing", "snapshot root is absent from the accessibility tree");
   if (!options.selector && !keepRefs) clearFrameRefs(tabId, scope);
-  const generation = snowflake();
+  const generation = snapshotGeneration();
   const byId = new Map(result.nodes.map((n) => [n.nodeId, n]));
   const lines: string[] = [];
   let count = 0;

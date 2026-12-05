@@ -12,6 +12,8 @@ export function readRange(args: Args): [number, number] {
 // Serialized into Chrome's execution context and called directly in Firefox's
 // isolated page world. Walks rendered DOM and open shadow roots while skipping
 // aria-hidden, zero-opacity, zero-font, clipped, and off-screen trap subtrees.
+// Only queries getBoundingClientRect() when CSS clipping or absolute/fixed
+// positioning is active, avoiding layout reads on ordinary static text blocks.
 export function visiblePageText(root: HTMLElement | null): string {
   if (!root) return "";
   if (typeof getComputedStyle !== "function" || typeof document === "undefined") {
@@ -32,7 +34,12 @@ export function visiblePageText(root: HTMLElement | null): string {
     "TITLE",
     "TRACK",
   ]);
-  const isClippedOut = (style: CSSStyleDeclaration, rect: DOMRect): boolean => {
+  const isClippedOut = (
+    style: CSSStyleDeclaration,
+    clipsOverflow: boolean,
+    positioned: boolean,
+    rect: DOMRect,
+  ): boolean => {
     const clipPath = style.clipPath || "";
     const insetMatch = /^inset\(\s*(\d+(?:\.\d+)?)(%|px)/iu.exec(clipPath);
     if (insetMatch) {
@@ -50,14 +57,9 @@ export function visiblePageText(root: HTMLElement | null): string {
     const legacyClip = style.clip || "";
     if (/^rect\(\s*0(?:px)?[\s,]+0(?:px)?[\s,]+0(?:px)?[\s,]+0(?:px)?\s*\)/iu.test(legacyClip))
       return true;
-    const clipsOverflow =
-      style.overflowX === "hidden" ||
-      style.overflowX === "clip" ||
-      style.overflowY === "hidden" ||
-      style.overflowY === "clip";
     if (clipsOverflow && (rect.width <= 1 || rect.height <= 1)) return true;
     if (
-      (style.position === "absolute" || style.position === "fixed") &&
+      positioned &&
       (rect.right <= 0 || rect.bottom <= 0) &&
       (rect.left <= -500 || rect.top <= -500)
     ) {
@@ -92,8 +94,22 @@ export function visiblePageText(root: HTMLElement | null): string {
     const style = getComputedStyle(el);
     if (style.display === "none" || style.contentVisibility === "hidden") return;
     if (Number.parseFloat(style.opacity || "1") === 0) return;
-    const rect = el.getBoundingClientRect();
-    if (isClippedOut(style, rect)) return;
+
+    const clipsOverflow =
+      style.overflowX === "hidden" ||
+      style.overflowX === "clip" ||
+      style.overflowY === "hidden" ||
+      style.overflowY === "clip";
+    const positioned = style.position === "absolute" || style.position === "fixed";
+    const hasClipRule =
+      (Boolean(style.clipPath) && style.clipPath !== "none") ||
+      (Boolean(style.clip) && style.clip !== "auto");
+    if (
+      (clipsOverflow || positioned || hasClipRule) &&
+      isClippedOut(style, clipsOverflow, positioned, el.getBoundingClientRect())
+    ) {
+      return;
+    }
 
     const shown = style.visibility !== "hidden" && style.visibility !== "collapse";
     const fontPx = Number.parseFloat(style.fontSize || "16");
@@ -130,8 +146,6 @@ export function visiblePageText(root: HTMLElement | null): string {
     .trim();
 }
 
-// Also serialized into the selected Chrome execution context. Slice there so
-// the complete document never crosses the debugger connection.
 export function readChunk(text: string, offset: number, size: number) {
   const boundary = (index: number): number => {
     const left = text.charCodeAt(index - 1);
