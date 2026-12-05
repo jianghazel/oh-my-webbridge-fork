@@ -7,7 +7,7 @@ import { readPreferences, type Controls, type Settings } from "./status.js";
 // Draws the activity layer on controlled tabs and publishes them for the
 // toolbar icon and the popup. The backend supplies the painter: Chrome
 // evaluates through its debugger session, Firefox injects a script.
-export type Painter = (tabId: number, state: ActivityState) => Promise<void>;
+export type Painter = (tabId: number, state: ActivityState) => Promise<boolean | void>;
 type Tab = {
   session: string;
   borrowed: boolean;
@@ -16,6 +16,9 @@ type Tab = {
   target?: Rect;
   settle?: ReturnType<typeof setTimeout>;
   painted: boolean;
+  pendingKey?: string;
+  lastKey?: string;
+  lastPaintAt?: number;
 };
 
 // Pages cannot load extension URLs, so the favicon is a data URL of the live
@@ -32,6 +35,7 @@ async function loadFavicon(): Promise<string> {
 // debugger session cannot leave it on a page. The "activity" alarm renews it
 // every 30 seconds, the shortest period Chrome allows.
 const lease = 75_000;
+const dedupWindowMs = 25_000;
 // The glow and focus frame stay this long after an action so consecutive
 // actions read as one activity.
 const settleMs = 600;
@@ -42,6 +46,7 @@ const tabs = new Map<number, Tab>();
 const capturing = new Map<number, number>();
 let painter: Painter | undefined;
 let enabled = true;
+let lastPublished = "";
 
 // Element actions and the label shown above their target.
 const labels: Record<string, MessageKey> = {
@@ -73,33 +78,70 @@ function state(tab: Tab, extra: Partial<Drawn> = {}): Drawn {
   };
 }
 
-async function paint(tabId: number, value: Drawn): Promise<void> {
+function visualKey(tabId: number, value: Drawn): string {
+  const rect = value.target;
+  const rectKey = rect ? `${rect.x},${rect.y},${rect.width},${rect.height}` : "";
+  return `${value.session}|${value.show ? 1 : 0}|${capturing.has(tabId) ? 1 : 0}|${value.busy ? 1 : 0}|${value.label ?? ""}|${rectKey}`;
+}
+
+async function paint(tabId: number, value: Drawn, key?: string): Promise<void> {
   if (!painter) return;
+  const tab = tabs.get(tabId);
+  if (tab && key) tab.pendingKey = key;
   try {
     favicon ??= loadFavicon();
     const icon = await favicon;
     const hidden = capturing.has(tabId) ? { hidden: true } : {};
-    await painter(tabId, { ...value, ...hidden, favicon: icon });
+    const applied = await painter(tabId, { ...value, ...hidden, favicon: icon });
+    const current = tabs.get(tabId);
+    if (current && key) {
+      if (current.pendingKey === key) current.pendingKey = undefined;
+      if (applied !== false) {
+        current.lastKey = key;
+        current.lastPaintAt = Date.now();
+      }
+    }
   } catch (error) {
+    const current = tabs.get(tabId);
+    if (current && key && current.pendingKey === key) current.pendingKey = undefined;
     // The layer is decoration, so a closed, restricted or detached tab loses
     // nothing but the layer.
     console.warn(`activity layer on tab ${tabId}`, (error as Error).message);
   }
 }
-function refresh(tabId: number): void {
+
+function refresh(tabId: number, force = false): void {
   const tab = tabs.get(tabId);
   if (!tab || !enabled) return;
+  const next = state(tab);
+  const key = visualKey(tabId, next);
+  const now = Date.now();
+  if (
+    !force &&
+    tab.painted &&
+    !capturing.has(tabId) &&
+    (tab.pendingKey === key ||
+      (tab.lastKey === key &&
+        tab.lastPaintAt !== undefined &&
+        now - tab.lastPaintAt < dedupWindowMs))
+  ) {
+    return;
+  }
   tab.painted = true;
-  void paint(tabId, state(tab));
+  void paint(tabId, next, key);
 }
 
 function publish(): void {
   const controls: Controls = {};
   for (const [tabId, tab] of tabs)
     controls[tabId] = { session: tab.session, borrowed: tab.borrowed, busy: tab.busy > 0 };
-  void chrome.storage.session
-    .set({ controls })
-    .catch((error: Error) => console.error("save controlled tabs", error.message));
+  const serialized = JSON.stringify(controls);
+  if (serialized === lastPublished) return;
+  lastPublished = serialized;
+  void chrome.storage.session.set({ controls }).catch((error: Error) => {
+    if (lastPublished === serialized) lastPublished = "";
+    console.error("save controlled tabs", error.message);
+  });
 }
 
 // Follows the sessions: newly controlled tabs get the layer, released ones lose it.
@@ -115,7 +157,7 @@ function sync(): void {
     const tab = tabs.get(tabId);
     if (tab && tab.session === owner.session) continue;
     tabs.set(tabId, { ...owner, busy: 0, painted: false });
-    refresh(tabId);
+    refresh(tabId, true);
   }
   publish();
 }
@@ -130,6 +172,7 @@ async function loadEnabled(): Promise<void> {
 
 export function startActivity(paintWith: Painter): void {
   painter = paintWith;
+  lastPublished = "";
   onSessionsChanged(sync);
   void loadEnabled();
   chrome.storage.onChanged.addListener((changes, area) => {
@@ -139,7 +182,9 @@ export function startActivity(paintWith: Painter): void {
     if (next === enabled) return;
     enabled = next;
     for (const [tabId, tab] of tabs) {
-      if (enabled) refresh(tabId);
+      tab.pendingKey = undefined;
+      tab.lastKey = undefined;
+      if (enabled) refresh(tabId, true);
       else if (tab.painted) {
         tab.painted = false;
         void paint(tabId, { ...state(tab), show: false });
@@ -148,10 +193,17 @@ export function startActivity(paintWith: Painter): void {
   });
   // A finished navigation replaces the document and the layer with it.
   chrome.tabs.onUpdated.addListener((tabId, change) => {
-    if (change.status === "complete") refresh(tabId);
+    if (change.status === "complete") {
+      const tab = tabs.get(tabId);
+      if (tab) {
+        tab.pendingKey = undefined;
+        tab.lastKey = undefined;
+      }
+      refresh(tabId, true);
+    }
   });
   chrome.alarms.onAlarm.addListener((alarm) => {
-    if (alarm.name === "activity") for (const tabId of tabs.keys()) refresh(tabId);
+    if (alarm.name === "activity") for (const tabId of tabs.keys()) refresh(tabId, true);
   });
   void chrome.alarms.create("activity", { periodInMinutes: 0.5 });
 }
@@ -188,7 +240,8 @@ export function actionFinished(tabId: number): void {
   clearTimeout(tab.settle);
   tab.settle = setTimeout(() => {
     tab.target = undefined;
-    refresh(tabId);
+    tab.label = undefined;
+    refresh(tabId, true);
     publish();
   }, settleMs);
 }
@@ -198,13 +251,22 @@ export async function withoutLayer<T>(tabId: number, capture: () => Promise<T>):
   capturing.set(tabId, (capturing.get(tabId) ?? 0) + 1);
   try {
     const tab = tabs.get(tabId);
-    if (tab?.painted) await paint(tabId, state(tab));
+    if (tab?.painted) {
+      tab.pendingKey = undefined;
+      tab.lastKey = undefined;
+      await paint(tabId, state(tab));
+    }
     return await capture();
   } finally {
     const count = capturing.get(tabId)! - 1;
     if (count) capturing.set(tabId, count);
     else capturing.delete(tabId);
-    if (tabs.get(tabId)?.painted) refresh(tabId);
+    const tab = tabs.get(tabId);
+    if (tab?.painted) {
+      tab.pendingKey = undefined;
+      tab.lastKey = undefined;
+      refresh(tabId, true);
+    }
   }
 }
 
@@ -213,5 +275,7 @@ export async function releaseLayer(tabId: number): Promise<void> {
   const tab = tabs.get(tabId);
   if (!tab?.painted) return;
   tab.painted = false;
+  tab.pendingKey = undefined;
+  tab.lastKey = undefined;
   await paint(tabId, { ...state(tab), show: false });
 }
