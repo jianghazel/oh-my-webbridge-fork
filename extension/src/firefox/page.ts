@@ -6,7 +6,7 @@
 // replaced document takes them along, and a page restored from the
 // back-forward cache drops them.
 import { snowflake } from "../id.js";
-import { readChunk, readRange } from "../page-read.js";
+import { readChunk, readRange, visiblePageText } from "../page-read.js";
 import { resolveElements } from "../locators.js";
 import { fail, fault, idleWindow, stringArg, type Json } from "../protocol.js";
 import {
@@ -358,7 +358,7 @@ function deepActive(): Element | null {
 function bodyText(): string {
   const body: HTMLElement | null = document.body;
   if (!body) fail("element_missing", "document has no body");
-  return body.innerText;
+  return visiblePageText(body);
 }
 
 // Roles follow HTML-AAM and ARIA, named like Chrome's accessibility tree where

@@ -50,7 +50,7 @@ import {
 } from "./protocol.js";
 import { releaseTabs } from "./release-tabs.js";
 import { quadRect } from "./layer.js";
-import { readChunk, readRange } from "./page-read.js";
+import { readChunk, readRange, visiblePageText } from "./page-read.js";
 import { snapshot } from "./snapshot.js";
 import {
   assertOwner,
@@ -856,7 +856,7 @@ async function run(command: Command, budget: Budget): Promise<object> {
       const [offset, size] = readRange(args);
       return evaluate(
         tabId,
-        `({url:location.href,title:document.title,...(${readChunk.toString()})(document.body?.innerText ?? "",${offset},${size})})`,
+        `({url:location.href,title:document.title,...(${readChunk.toString()})((${visiblePageText.toString()})(document.body),${offset},${size})})`,
       );
     }
     case "find": {

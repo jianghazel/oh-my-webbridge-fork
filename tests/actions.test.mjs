@@ -2346,3 +2346,120 @@ test("Chrome batch wait idle follows tab switches inside the batch", async (t) =
   assert.equal(out.results.length, 3);
   assert.ok(Date.now() - startedAt >= 100);
 });
+
+test("visiblePageText strips hidden CSS and ARIA traps without querying geometry on static blocks", async (t) => {
+  const { build } = await import("esbuild");
+  const built = await build({
+    entryPoints: ["extension/src/page-read.ts"],
+    bundle: true,
+    write: false,
+    format: "esm",
+  });
+  const { visiblePageText } = await import(
+    `data:text/javascript;base64,${Buffer.from(built.outputFiles[0].text).toString("base64")}`
+  );
+  let rectReads = 0;
+  const makeText = (value) => ({ nodeType: 3, nodeValue: value });
+  const makeEl = (
+    tag,
+    {
+      attrs = {},
+      style = {},
+      rect = { left: 10, top: 10, right: 210, bottom: 40, width: 200, height: 30 },
+      children = [],
+      shadowChildren = null,
+    } = {},
+  ) => ({
+    nodeType: 1,
+    tagName: tag.toUpperCase(),
+    hasAttribute: (k) => Object.hasOwn(attrs, k),
+    getAttribute: (k) => (Object.hasOwn(attrs, k) ? String(attrs[k]) : null),
+    getBoundingClientRect: () => {
+      rectReads++;
+      return rect;
+    },
+    childNodes: children,
+    children: children.filter((c) => c.nodeType === 1),
+    shadowRoot: shadowChildren ? { childNodes: shadowChildren } : null,
+    __style: {
+      display: "block",
+      visibility: "visible",
+      opacity: "1",
+      fontSize: "16px",
+      clipPath: "none",
+      clip: "auto",
+      overflowX: "visible",
+      overflowY: "visible",
+      position: "static",
+      contentVisibility: "visible",
+      ...style,
+    },
+  });
+
+  const prevGetComputedStyle = globalThis.getComputedStyle;
+  const prevDoc = globalThis.document;
+  globalThis.document = {};
+  globalThis.getComputedStyle = (el) => el.__style;
+  t.after(() => {
+    globalThis.getComputedStyle = prevGetComputedStyle;
+    globalThis.document = prevDoc;
+  });
+
+  const staticParagraphs = Array.from({ length: 50 }, (_, i) =>
+    makeEl("p", { children: [makeText(`Paragraph ${i}`)] }),
+  );
+  const body = makeEl("body", {
+    children: [
+      ...staticParagraphs,
+      makeEl("div", { style: { display: "none" }, children: [makeText("CANARY_NONE")] }),
+      makeEl("div", {
+        style: { visibility: "hidden" },
+        children: [
+          makeText("CANARY_HIDDEN"),
+          makeEl("span", {
+            style: { visibility: "visible", display: "inline" },
+            children: [makeText("Visible Child")],
+          }),
+        ],
+      }),
+      makeEl("div", { attrs: { "aria-hidden": "true" }, children: [makeText("CANARY_ARIA")] }),
+      makeEl("div", { style: { opacity: "0" }, children: [makeText("CANARY_OPACITY")] }),
+      makeEl("div", { style: { fontSize: "0px" }, children: [makeText("CANARY_ZERO_FONT")] }),
+      makeEl("span", {
+        style: { clipPath: "inset(50%)", display: "inline-block" },
+        children: [makeText("CANARY_CLIP_PATH")],
+      }),
+      makeEl("span", {
+        style: { overflowX: "hidden", overflowY: "hidden" },
+        rect: { left: 0, top: 0, right: 1, bottom: 1, width: 1, height: 1 },
+        children: [makeText("CANARY_1PX_OVERFLOW")],
+      }),
+      makeEl("div", {
+        style: { position: "absolute" },
+        rect: { left: -99999, top: 0, right: -99899, bottom: 20, width: 100, height: 20 },
+        children: [makeText("CANARY_OFFSCREEN")],
+      }),
+      makeEl("div", {
+        shadowChildren: [makeEl("p", { children: [makeText("Shadow Invoice 42")] })],
+      }),
+    ],
+  });
+
+  const extracted = visiblePageText(body);
+  assert.equal(rectReads, 3, "only clipped/positioned traps trigger getBoundingClientRect()");
+  assert.match(extracted, /Paragraph 49/u);
+  assert.match(extracted, /Visible Child/u);
+  assert.match(extracted, /Shadow Invoice 42/u);
+  for (const canary of [
+    "CANARY_NONE",
+    "CANARY_HIDDEN",
+    "CANARY_ARIA",
+    "CANARY_OPACITY",
+    "CANARY_ZERO_FONT",
+    "CANARY_CLIP_PATH",
+    "CANARY_1PX_OVERFLOW",
+    "CANARY_OFFSCREEN",
+  ]) {
+    assert.equal(extracted.includes(canary), false, `leaked ${canary}`);
+  }
+});
