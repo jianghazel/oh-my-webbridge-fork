@@ -2439,4 +2439,23 @@ test("CSS fill and click resolve objectId directly and re-locate SPA re-mounts o
   // Transient cover + SPA re-mount: attempt 1 gets css-obj-3 ('covered'), attempt 2 re-locates css-obj-4.
   await f.run("task", "click", { selector: "#remount-btn" });
   assert.equal(locateCount, 4, "covered retry re-resolves selector cleanly after SPA re-mount");
+
+  // @e ref click resolves DOM.resolveNode once (not twice across connected() + object()).
+  globalThis.chrome.debugger.sendCommand = origSend;
+  const snap = await f.run("task", "snapshot", {});
+  const ref = snap.tree.match(/@e\S+/u)[0];
+  let refResolves = 0;
+  reply({
+    "DOM.resolveNode": () => {
+      refResolves++;
+      return { object: { type: "object", objectId: "ref-obj-1" } };
+    },
+    "Runtime.callFunctionOn": () => ({ result: { type: "boolean", value: true } }),
+    "DOM.getContentQuads": ({ objectId }) => {
+      assert.equal(objectId, "ref-obj-1");
+      return { quads: [[10, 20, 110, 20, 110, 50, 10, 50]] };
+    },
+  });
+  await f.run("task", "click", { selector: ref });
+  assert.equal(refResolves, 1, "@e action resolves backendNodeId once instead of twice");
 });

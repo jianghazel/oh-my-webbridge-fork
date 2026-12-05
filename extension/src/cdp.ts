@@ -379,20 +379,24 @@ async function locate(tabId: number, selector: string, pick: "[0]" | ".length"):
   if (found.exceptionDetails) fail("invalid_args", thrown(found.exceptionDetails));
   return found.result;
 }
+function lookupRef(tabId: number, selector: string): { backendNodeId: number } {
+  const ref = refs.get(selector);
+  const scope = scopes.get(tabId);
+  if (
+    !ref ||
+    ref.tabId !== tabId ||
+    ref.scope?.frameId !== scope?.frameId ||
+    ref.scope?.contextId !== scope?.contextId ||
+    ref.scope?.sessionId !== scope?.sessionId
+  )
+    fail("stale_ref", "element reference expired; take a fresh snapshot");
+  return { backendNodeId: ref.backendNodeId };
+}
 export async function node(tabId: number, selector: string): Promise<{ backendNodeId: number }> {
   if (selector.startsWith("@e")) {
-    const ref = refs.get(selector);
-    const scope = scopes.get(tabId);
-    if (
-      !ref ||
-      ref.tabId !== tabId ||
-      ref.scope?.frameId !== scope?.frameId ||
-      ref.scope?.contextId !== scope?.contextId ||
-      ref.scope?.sessionId !== scope?.sessionId
-    )
-      fail("stale_ref", "element reference expired; take a fresh snapshot");
-    if (!(await connected(tabId, selector, ref.backendNodeId))) nodeGone(selector);
-    return { backendNodeId: ref.backendNodeId };
+    const { backendNodeId } = lookupRef(tabId, selector);
+    if (!(await connected(tabId, selector, backendNodeId))) nodeGone(selector);
+    return { backendNodeId };
   }
   if (selector.startsWith("role=")) {
     const nodes = await roleNodes(tabId, selector);
@@ -492,7 +496,35 @@ export async function countNodes(tabId: number, selector: string): Promise<numbe
   return (await locate(tabId, selector, ".length")).value as number;
 }
 export async function object(tabId: number, selector: string): Promise<string> {
-  if (!selector.startsWith("@e") && !selector.startsWith("role=")) {
+  if (selector.startsWith("@e")) {
+    const { backendNodeId } = lookupRef(tabId, selector);
+    const { object } = await elementSend<{ object: Remote }>(tabId, selector, "DOM.resolveNode", {
+      backendNodeId,
+    });
+    if (!object.objectId) nodeGone(selector);
+    const objectId = object.objectId;
+    try {
+      const { result } = await elementSend<{ result: Remote }>(
+        tabId,
+        selector,
+        "Runtime.callFunctionOn",
+        {
+          objectId,
+          functionDeclaration: "function(){return this.isConnected}",
+          returnByValue: true,
+        },
+      );
+      if (!result.value) {
+        await release(tabId, objectId);
+        nodeGone(selector);
+      }
+      return objectId;
+    } catch (error) {
+      await release(tabId, objectId);
+      throw error;
+    }
+  }
+  if (!selector.startsWith("role=")) {
     const found = await locate(tabId, selector, "[0]");
     if (!found.objectId) fail("element_missing", `no element matches ${selector}`);
     return found.objectId;
