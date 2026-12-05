@@ -2458,4 +2458,17 @@ test("CSS fill and click resolve objectId directly and re-locate SPA re-mounts o
   });
   await f.run("task", "click", { selector: ref });
   assert.equal(refResolves, 1, "@e action resolves backendNodeId once instead of twice");
+
+  // Disconnected @e ref releases the resolved remote object exactly once.
+  let detachedReleases = 0;
+  reply({
+    "DOM.resolveNode": () => ({ object: { type: "object", objectId: "ref-obj-gone" } }),
+    "Runtime.callFunctionOn": () => ({ result: { type: "boolean", value: false } }),
+    "Runtime.releaseObject": ({ objectId }) => {
+      if (objectId === "ref-obj-gone") detachedReleases++;
+      return {};
+    },
+  });
+  await assert.rejects(f.run("task", "click", { selector: ref }), { code: "stale_ref" });
+  assert.equal(detachedReleases, 1, "detached @e ref releases its remote object once");
 });
