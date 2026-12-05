@@ -25,6 +25,7 @@ import {
   rawEventTabs,
 } from "./cdp.js";
 import { actionTarget, releaseLayer } from "./activity.js";
+import type { Rect } from "./overlay.js";
 import { feature, forgetObservations } from "./features.js";
 import {
   forgetFrames,
@@ -40,10 +41,13 @@ import {
   batchSteps,
   fail,
   fault,
-  idleWindow,
   nextPoll,
+  pause,
   stringArg,
+  validateWaitArgs,
+  waitBudget,
   waitCheck,
+  waitPause,
   type Args,
   type Budget,
   type Command,
@@ -51,7 +55,6 @@ import {
 } from "./protocol.js";
 import { releaseTabs } from "./release-tabs.js";
 import { quadRect } from "./layer.js";
-import type { Rect } from "./overlay.js";
 import { readChunk, readRange } from "./page-read.js";
 import { snapshot } from "./snapshot.js";
 import {
@@ -330,17 +333,15 @@ async function point(
   tabId: number,
   selector: string,
   action: string,
+  budget: Budget,
 ): Promise<{ x: number; y: number }> {
   await sendRoot(tabId, "Emulation.setFocusEmulationEnabled", { enabled: true });
   try {
     // An element without a box has no point to act on; at a covered element's
-    // center another element would receive the input.
-    const quad = await withObject(tabId, selector, async (_objectId, call) => {
-      const check = await call<{
-        result: { value?: "hidden" | "covered" | true };
-        exceptionDetails?: { text: string; exception?: { description?: string } };
-      }>("Runtime.callFunctionOn", {
-        functionDeclaration: `async function(){
+    // center another element would receive the input. Transient reflows or
+    // transitions in SPAs can briefly cover a target, so retry within a short
+    // bounded window before failing.
+    const reachFn = `async function(){
       const before=this.getBoundingClientRect();
       this.scrollIntoView({block:'nearest',inline:'nearest',behavior:'instant'});
       const after=this.getBoundingClientRect();
@@ -353,24 +354,25 @@ async function point(
       if(!r.width||!r.height) return 'hidden';
       if(!hit||!(hit===this||this.contains(hit))) return 'covered';
       return true;
-    }`,
-        returnByValue: true,
-        awaitPromise: true,
-        userGesture: true,
+    }`;
+    let reach: "hidden" | "covered" | true = "covered";
+    let quad: number[] | undefined;
+    for (let attempt = 0; attempt <= 6; attempt++) {
+      budget.check();
+      const step = await withObject(tabId, selector, async ({ send: sendNode, callFunction }) => {
+        const state = await callFunction<"hidden" | "covered" | true>(reachFn);
+        if (state !== true) return { state, quad: undefined };
+        const result = await sendNode<{ quads: number[][] }>("DOM.getContentQuads");
+        return { state, quad: result.quads[0] };
       });
-      if (check.exceptionDetails) {
-        const msg =
-          check.exceptionDetails.exception?.description?.split("\n")[0] ??
-          check.exceptionDetails.text;
-        fail("element_action_failed", msg);
-      }
-      if (check.result.value === "hidden")
-        fail("element_hidden", "element is hidden: it has no box");
-      if (check.result.value === "covered")
-        fail("element_action_failed", "element is covered by another element");
-      const result = await call<{ quads: number[][] }>("DOM.getContentQuads");
-      return result.quads[0];
-    });
+      reach = step.state;
+      quad = step.quad;
+      if (reach !== "covered") break;
+      if (attempt === 6 || budget.deadline - Date.now() <= 50) break;
+      await pause(50, budget.signal);
+    }
+    if (reach === "hidden") fail("element_hidden", "element is hidden: it has no box");
+    if (reach === "covered") fail("element_action_failed", "element is covered by another element");
     if (!quad || quad.length !== 8) fail("element_hidden", "element has no content quad");
     const target = quadRect(tabId, quad);
     if (target) actionTarget(tabId, target, action);
@@ -890,7 +892,7 @@ async function run(command: Command, budget: Budget): Promise<object> {
     case "dblclick":
     case "mouse_click": {
       const p = args.selector
-        ? await point(tabId, args.selector, action)
+        ? await point(tabId, args.selector, action, budget)
         : { x: args.x!, y: args.y! };
       if (!Number.isFinite(p.x) || !Number.isFinite(p.y))
         fail("invalid_args", "selector or finite x/y coordinates required");
@@ -914,7 +916,7 @@ async function run(command: Command, budget: Budget): Promise<object> {
       return { success: true };
     }
     case "hover": {
-      const p = await point(tabId, stringArg(args.selector, "selector"), action);
+      const p = await point(tabId, stringArg(args.selector, "selector"), action, budget);
       budget.check();
       await mouse(tabId, "mouseMoved", p, "none");
       return { success: true };
@@ -927,7 +929,7 @@ async function run(command: Command, budget: Budget): Promise<object> {
         selector,
         `function(){this.focus();if(this.isContentEditable){const r=document.createRange();r.selectNodeContents(this);const s=getSelection();s.removeAllRanges();s.addRange(r);}else if(typeof this.select==='function'){this.select();}else{throw Error('element is not editable');}const b=this.getBoundingClientRect();return {x:b.left,y:b.top,width:b.width,height:b.height};}`,
       );
-      if (typeof rect === "object" && rect !== null && topDocument(tabId))
+      if (typeof rect === "object" && rect !== null && "x" in rect && topDocument(tabId))
         actionTarget(tabId, rect, "fill");
       budget.check();
       // Chrome emits trusted beforeinput/input; no synthetic JS value setter is needed.
@@ -1062,8 +1064,8 @@ async function run(command: Command, budget: Budget): Promise<object> {
       });
       return { success: true };
     case "drag": {
-      const from = await point(tabId, stringArg(args.from, "from"), action);
-      const to = await point(tabId, stringArg(args.to, "to"), action);
+      const from = await point(tabId, stringArg(args.from, "from"), action, budget);
+      const to = await point(tabId, stringArg(args.to, "to"), action, budget);
       budget.check();
       await mouse(tabId, "mouseMoved", from, "none");
       await mouse(tabId, "mousePressed", from);
@@ -1087,19 +1089,17 @@ async function run(command: Command, budget: Budget): Promise<object> {
       return { success: true };
     }
     case "wait": {
-      const quietMs = idleWindow(args.idle);
-      if (quietMs !== undefined && args.state === "hidden")
-        fail("invalid_args", "wait idle does not support state: hidden");
-      const hasOther = Boolean(
-        args.selector || args.expression || args.load || args.text || args.url,
-      );
-      if (!hasOther && quietMs === undefined)
-        fail("invalid_args", "wait requires selector, expression, load, text, url or idle");
+      const { quietMs, delayMs, hasOther } = validateWaitArgs(args);
+      const stepBudget = waitBudget(budget, args.timeoutMs);
+      if (delayMs !== undefined) {
+        await waitPause(stepBudget, delayMs);
+        return { success: true };
+      }
       if (quietMs === undefined) {
         for (;;) {
-          const matched = await waitCheck(budget, () => waitCondition(tabId, args));
+          const matched = await waitCheck(stepBudget, () => waitCondition(tabId, args));
           if (matched !== (args.state === "hidden")) return { success: true };
-          await nextPoll(budget);
+          await nextPoll(stepBudget);
         }
       }
       const netIdle = await watchNetworkIdle(tabId);
@@ -1128,7 +1128,7 @@ async function run(command: Command, budget: Budget): Promise<object> {
       })()`;
       try {
         for (;;) {
-          const settled = await waitCheck(budget, async () => {
+          const settled = await waitCheck(stepBudget, async () => {
             if (!(await evaluate<boolean>(tabId, installExpr))) return false;
             if (hasOther) {
               const cond = await waitCondition(tabId, args);
@@ -1138,7 +1138,7 @@ async function run(command: Command, budget: Budget): Promise<object> {
             return net.inflight === 0 && Date.now() - net.lastActivity >= quietMs;
           });
           if (settled) return { success: true };
-          await nextPoll(budget);
+          await nextPoll(stepBudget);
         }
       } finally {
         await evaluate(tabId, cleanupExpr).catch(() => {});

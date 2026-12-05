@@ -2347,22 +2347,85 @@ test("Chrome batch wait idle follows tab switches inside the batch", async (t) =
   assert.ok(Date.now() - startedAt >= 100);
 });
 
-test("CSS fill and click resolve objectId directly without redundant DOM.describeNode or DOM.resolveNode hops", async (t) => {
+test("Chrome point retries transient covered elements within a short window", async (t) => {
+  const f = await borrowFixture(t);
+  await f.borrow("task");
+  const snap = await f.run("task", "snapshot", {});
+  const ref = snap.tree.match(/@e[a-z0-9]+\.\d+/u)[0];
+  let checks = 0;
+  reply({
+    "Runtime.callFunctionOn": ({ functionDeclaration }) => {
+      if (functionDeclaration.includes("isConnected"))
+        return { result: { type: "boolean", value: true } };
+      checks++;
+      return {
+        result:
+          checks === 1 ? { type: "string", value: "covered" } : { type: "boolean", value: true },
+      };
+    },
+    "DOM.getContentQuads": () => ({ quads: [[10, 10, 30, 10, 30, 30, 10, 30]] }),
+  });
+  await f.run("task", "click", { selector: ref });
+  assert.equal(checks, 2);
+  assert.ok(f.calls.some((c) => c.method === "Input.dispatchMouseEvent"));
+});
+
+test("Chrome wait respects args.timeoutMs and supports args.ms", async (t) => {
+  const f = await borrowFixture(t);
+  await f.borrow("task");
+
+  // args.timeoutMs caps the wait step before a longer outer request deadline.
+  const { budget: longBudget } = deadlineBudget(t, 5000);
+  const startedAt = Date.now();
+  await assert.rejects(
+    f.m.execute(
+      { session: "task", action: "wait", args: { url: "*nomatch*", timeoutMs: 250 } },
+      longBudget,
+    ),
+    { code: "wait_timeout" },
+  );
+  assert.ok(Date.now() - startedAt < 1500);
+
+  // args.ms waits for the requested delay and rejects invalid combinations.
+  const delayStart = Date.now();
+  assert.deepEqual(await f.run("task", "wait", { ms: 60 }), { success: true });
+  assert.ok(Date.now() - delayStart >= 50);
+
+  await assert.rejects(f.run("task", "wait", { ms: 60, text: "ready" }), { code: "invalid_args" });
+  await assert.rejects(f.run("task", "wait", { ms: 0 }), { code: "invalid_args" });
+  const { budget: shortBudget } = deadlineBudget(t, 700);
+  await assert.rejects(
+    f.m.execute({ session: "task", action: "wait", args: { ms: 2000 } }, shortBudget),
+    { code: "wait_timeout" },
+  );
+});
+
+test("CSS fill and click resolve objectId directly and re-locate SPA re-mounts on covered retry", async (t) => {
   const f = await borrowFixture(t);
   await f.borrow("task");
   const seen = [];
+  let locateCount = 0;
   const origSend = globalThis.chrome.debugger.sendCommand;
+  t.after(() => {
+    if (globalThis.chrome?.debugger) globalThis.chrome.debugger.sendCommand = origSend;
+  });
   globalThis.chrome.debugger.sendCommand = async (source, method, params) => {
     seen.push(method);
-    if (method === "Runtime.evaluate") return { result: { type: "object", objectId: "css-obj-1" } };
+    if (method === "Runtime.evaluate") {
+      locateCount++;
+      return { result: { type: "object", objectId: `css-obj-${locateCount}` } };
+    }
     if (method === "Runtime.callFunctionOn") {
       if (params.functionDeclaration.includes("elementFromPoint")) {
+        if (params.objectId === "css-obj-3") {
+          return { result: { type: "string", value: "covered" } };
+        }
         return { result: { type: "boolean", value: true } };
       }
       return { result: { type: "object", value: { x: 10, y: 20, width: 100, height: 30 } } };
     }
     if (method === "DOM.getContentQuads") {
-      assert.equal(params.objectId, "css-obj-1");
+      assert.ok(params.objectId === "css-obj-2" || params.objectId === "css-obj-4");
       return { quads: [[10, 20, 110, 20, 110, 50, 10, 50]] };
     }
     return origSend(source, method, params);
@@ -2371,9 +2434,9 @@ test("CSS fill and click resolve objectId directly without redundant DOM.describ
   await f.run("task", "click", { selector: "#submit" });
   assert.equal(seen.includes("DOM.describeNode"), false, "CSS locator avoids DOM.describeNode");
   assert.equal(seen.includes("DOM.resolveNode"), false, "CSS locator avoids DOM.resolveNode");
-  assert.equal(
-    seen.filter((m) => m === "Runtime.evaluate").length,
-    2,
-    "one Runtime.evaluate locate for fill and one for click",
-  );
+  assert.equal(locateCount, 2, "one Runtime.evaluate locate for fill and one for uncovered click");
+
+  // Transient cover + SPA re-mount: attempt 1 gets css-obj-3 ('covered'), attempt 2 re-locates css-obj-4.
+  await f.run("task", "click", { selector: "#remount-btn" });
+  assert.equal(locateCount, 4, "covered retry re-resolves selector cleanly after SPA re-mount");
 });
