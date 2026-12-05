@@ -2346,3 +2346,34 @@ test("Chrome batch wait idle follows tab switches inside the batch", async (t) =
   assert.equal(out.results.length, 3);
   assert.ok(Date.now() - startedAt >= 100);
 });
+
+test("CSS fill and click resolve objectId directly without redundant DOM.describeNode or DOM.resolveNode hops", async (t) => {
+  const f = await borrowFixture(t);
+  await f.borrow("task");
+  const seen = [];
+  const origSend = globalThis.chrome.debugger.sendCommand;
+  globalThis.chrome.debugger.sendCommand = async (source, method, params) => {
+    seen.push(method);
+    if (method === "Runtime.evaluate") return { result: { type: "object", objectId: "css-obj-1" } };
+    if (method === "Runtime.callFunctionOn") {
+      if (params.functionDeclaration.includes("elementFromPoint")) {
+        return { result: { type: "boolean", value: true } };
+      }
+      return { result: { type: "object", value: { x: 10, y: 20, width: 100, height: 30 } } };
+    }
+    if (method === "DOM.getContentQuads") {
+      assert.equal(params.objectId, "css-obj-1");
+      return { quads: [[10, 20, 110, 20, 110, 50, 10, 50]] };
+    }
+    return origSend(source, method, params);
+  };
+  await f.run("task", "fill", { selector: "#name", value: "Ada" });
+  await f.run("task", "click", { selector: "#submit" });
+  assert.equal(seen.includes("DOM.describeNode"), false, "CSS locator avoids DOM.describeNode");
+  assert.equal(seen.includes("DOM.resolveNode"), false, "CSS locator avoids DOM.resolveNode");
+  assert.equal(
+    seen.filter((m) => m === "Runtime.evaluate").length,
+    2,
+    "one Runtime.evaluate locate for fill and one for click",
+  );
+});

@@ -492,9 +492,31 @@ export async function countNodes(tabId: number, selector: string): Promise<numbe
   return (await locate(tabId, selector, ".length")).value as number;
 }
 export async function object(tabId: number, selector: string): Promise<string> {
+  if (!selector.startsWith("@e") && !selector.startsWith("role=")) {
+    const found = await locate(tabId, selector, "[0]");
+    if (!found.objectId) fail("element_missing", `no element matches ${selector}`);
+    return found.objectId;
+  }
   const { object } = await nodeCommand<{ object: Remote }>(tabId, selector, "DOM.resolveNode");
   if (!object.objectId) nodeGone(selector);
   return object.objectId;
+}
+export async function withObject<T>(
+  tabId: number,
+  selector: string,
+  fn: (
+    objectId: string,
+    call: <R extends object>(method: string, params?: JsonObject) => Promise<R>,
+  ) => Promise<T>,
+): Promise<T> {
+  const objectId = await object(tabId, selector);
+  try {
+    return await fn(objectId, (method, params = {}) =>
+      elementSend(tabId, selector, method, { objectId, ...params }),
+    );
+  } finally {
+    await release(tabId, objectId);
+  }
 }
 export async function onNode<T>(
   tabId: number,
@@ -502,14 +524,10 @@ export async function onNode<T>(
   functionDeclaration: string,
   args: (string | boolean)[] = [],
 ): Promise<T> {
-  const objectId = await object(tabId, selector);
-  try {
-    const result = await elementSend<{ result: Remote; exceptionDetails?: ExceptionDetails }>(
-      tabId,
-      selector,
+  return withObject(tabId, selector, async (_objectId, call) => {
+    const result = await call<{ result: Remote; exceptionDetails?: ExceptionDetails }>(
       "Runtime.callFunctionOn",
       {
-        objectId,
         functionDeclaration,
         arguments: args.map((value) => ({ value })),
         returnByValue: true,
@@ -519,7 +537,5 @@ export async function onNode<T>(
     );
     if (result.exceptionDetails) fail("element_action_failed", thrown(result.exceptionDetails));
     return result.result.value as T;
-  } finally {
-    await release(tabId, objectId);
-  }
+  });
 }

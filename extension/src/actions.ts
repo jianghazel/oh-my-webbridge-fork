@@ -18,6 +18,7 @@ import {
   evaluate,
   nodeCommand,
   onNode,
+  withObject,
   pageEventsDisabled,
   send,
   sendRoot,
@@ -50,6 +51,7 @@ import {
 } from "./protocol.js";
 import { releaseTabs } from "./release-tabs.js";
 import { quadRect } from "./layer.js";
+import type { Rect } from "./overlay.js";
 import { readChunk, readRange } from "./page-read.js";
 import { snapshot } from "./snapshot.js";
 import {
@@ -333,10 +335,12 @@ async function point(
   try {
     // An element without a box has no point to act on; at a covered element's
     // center another element would receive the input.
-    const reach = await onNode<"hidden" | "covered" | true>(
-      tabId,
-      selector,
-      `async function(){
+    const quad = await withObject(tabId, selector, async (_objectId, call) => {
+      const check = await call<{
+        result: { value?: "hidden" | "covered" | true };
+        exceptionDetails?: { text: string; exception?: { description?: string } };
+      }>("Runtime.callFunctionOn", {
+        functionDeclaration: `async function(){
       const before=this.getBoundingClientRect();
       this.scrollIntoView({block:'nearest',inline:'nearest',behavior:'instant'});
       const after=this.getBoundingClientRect();
@@ -350,11 +354,23 @@ async function point(
       if(!hit||!(hit===this||this.contains(hit))) return 'covered';
       return true;
     }`,
-    );
-    if (reach === "hidden") fail("element_hidden", "element is hidden: it has no box");
-    if (reach === "covered") fail("element_action_failed", "element is covered by another element");
-    const result = await nodeCommand<{ quads: number[][] }>(tabId, selector, "DOM.getContentQuads");
-    const quad = result.quads[0];
+        returnByValue: true,
+        awaitPromise: true,
+        userGesture: true,
+      });
+      if (check.exceptionDetails) {
+        const msg =
+          check.exceptionDetails.exception?.description?.split("\n")[0] ??
+          check.exceptionDetails.text;
+        fail("element_action_failed", msg);
+      }
+      if (check.result.value === "hidden")
+        fail("element_hidden", "element is hidden: it has no box");
+      if (check.result.value === "covered")
+        fail("element_action_failed", "element is covered by another element");
+      const result = await call<{ quads: number[][] }>("DOM.getContentQuads");
+      return result.quads[0];
+    });
     if (!quad || quad.length !== 8) fail("element_hidden", "element has no content quad");
     const target = quadRect(tabId, quad);
     if (target) actionTarget(tabId, target, action);
@@ -906,11 +922,13 @@ async function run(command: Command, budget: Budget): Promise<object> {
     case "fill": {
       const selector = stringArg(args.selector, "selector");
       if (typeof args.value !== "string") fail("invalid_args", "value must be a string");
-      await onNode(
+      const rect = await onNode<Rect | boolean>(
         tabId,
         selector,
-        `function(){this.focus();if(this.isContentEditable){const r=document.createRange();r.selectNodeContents(this);const s=getSelection();s.removeAllRanges();s.addRange(r);}else if(typeof this.select==='function'){this.select();}else{throw Error('element is not editable');}return true;}`,
+        `function(){this.focus();if(this.isContentEditable){const r=document.createRange();r.selectNodeContents(this);const s=getSelection();s.removeAllRanges();s.addRange(r);}else if(typeof this.select==='function'){this.select();}else{throw Error('element is not editable');}const b=this.getBoundingClientRect();return {x:b.left,y:b.top,width:b.width,height:b.height};}`,
       );
+      if (typeof rect === "object" && rect !== null && topDocument(tabId))
+        actionTarget(tabId, rect, "fill");
       budget.check();
       // Chrome emits trusted beforeinput/input; no synthetic JS value setter is needed.
       if (args.value === "") {

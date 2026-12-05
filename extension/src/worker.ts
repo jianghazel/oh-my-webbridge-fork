@@ -119,7 +119,7 @@ chrome.tabGroups.onRemoved.addListener((group) => {
 });
 // Element actions that do not aim the pointer report their target here; the
 // pointer actions report it from the point they aim at (actions.ts).
-const pointer = new Set(["click", "dblclick", "mouse_click", "hover", "drag"]);
+const selfReported = new Set(["click", "dblclick", "mouse_click", "hover", "drag", "fill"]);
 const measure =
   "function(){const r=this.getBoundingClientRect();return {x:r.left,y:r.top,width:r.width,height:r.height};}";
 
@@ -138,7 +138,7 @@ async function tracked(command: Command, budget: Budget): Promise<object> {
   const follow =
     drawing &&
     elementAction(command.action) &&
-    !pointer.has(command.action) &&
+    !selfReported.has(command.action) &&
     selector !== undefined &&
     topDocument(tabId);
   const target = async (): Promise<void> => {
