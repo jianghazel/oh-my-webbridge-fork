@@ -5,15 +5,17 @@ import { applyActivity, type ActivityState, type Rect } from "./overlay.js";
 const source = applyActivity.toString();
 
 // Chrome draws the activity layer through the tab's debugger session. Drawing
-// never attaches the debugger on its own.
-export async function paintChrome(tabId: number, state: ActivityState): Promise<void> {
-  if (!attached(tabId)) return;
+// never attaches the debugger on its own; returning false tells the caller no
+// document received the paint yet.
+export async function paintChrome(tabId: number, state: ActivityState): Promise<boolean> {
+  if (!attached(tabId)) return false;
   const result = await sendRoot<{ exceptionDetails?: { text: string } }>(
     tabId,
     "Runtime.evaluate",
     { expression: `(${source})(${JSON.stringify(state)})` },
   );
   if (result.exceptionDetails) throw new Error(result.exceptionDetails.text);
+  return true;
 }
 
 // The viewport rectangle of a content quad from DOM.getContentQuads, or

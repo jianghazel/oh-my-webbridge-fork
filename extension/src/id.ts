@@ -20,3 +20,14 @@ export function snowflake(): string {
   }
   return ((BigInt(last - epoch) << 22n) | (worker << 12n) | BigInt(sequence)).toString(36);
 }
+
+const snapshotPrefix = (crypto.getRandomValues(new Uint16Array(1))[0]! % 1296)
+  .toString(36)
+  .padStart(2, "0");
+let snapshotSequence = 0;
+
+// Short per-snapshot generation tag for @e references: two random base-36
+// characters per worker or page-script boot plus an increasing base-36 counter.
+export function snapshotGeneration(): string {
+  return snapshotPrefix + (snapshotSequence++).toString(36);
+}

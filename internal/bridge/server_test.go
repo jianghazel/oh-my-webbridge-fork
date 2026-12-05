@@ -9,12 +9,15 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"sync"
 	"syscall"
 	"testing"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
@@ -969,5 +972,73 @@ func TestPageCDPForwardsEarlyEventsAndLargeCommands(t *testing.T) {
 	evaluate(2, strings.Repeat("x", 3<<20))
 	if want := fmt.Sprintf("response 2 with %d bytes", 3<<20); got[len(got)-1] != want {
 		t.Fatalf("client received %q, want %s", got, want)
+	}
+}
+
+func TestValidSessionParityAndJsonOutContentLength(t *testing.T) {
+	ref := regexp.MustCompile(`^[\pL\pN_.-]{1,96}$`)
+	samples := []string{
+		"",
+		"task-1_alpha.2",
+		strings.Repeat("a", 96),
+		strings.Repeat("a", 97),
+		"会话_01-β",
+		strings.Repeat("测", 96),
+		strings.Repeat("测", 97),
+		"bad space",
+		"slash/name",
+		string([]byte{'a', 0xff, 'b'}),
+		string([]byte{0xed, 0xa0, 0x80}),
+	}
+	for _, sample := range samples {
+		if got, want := validSession(sample), ref.MatchString(sample); got != want {
+			t.Fatalf("validSession(%q) = %v, want %v", sample, got, want)
+		}
+	}
+	for r := rune(0); r <= unicode.MaxRune; r++ {
+		if !utf8.ValidRune(r) {
+			continue
+		}
+		s := string(r)
+		if got, want := validSession(s), ref.MatchString(s); got != want {
+			t.Fatalf("rune U+%04X: validSession = %v, want %v", r, got, want)
+		}
+	}
+
+	var wg sync.WaitGroup
+	for g := 0; g < 32; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			rec := httptest.NewRecorder()
+			jsonOut(rec, 200, Reply{ID: fmt.Sprintf("k%d", id), Result: json.RawMessage(`{"ok":true}`)})
+			if got := rec.Header().Get("Content-Length"); got == "" || got != fmt.Sprintf("%d", rec.Body.Len()) {
+				t.Errorf("Content-Length = %q, body len = %d", got, rec.Body.Len())
+			}
+		}(g)
+	}
+	wg.Wait()
+
+	largePayload := strings.Repeat("x", 80<<10)
+	recLarge := httptest.NewRecorder()
+	jsonOut(recLarge, 200, Reply{ID: "large", Result: json.RawMessage(fmt.Sprintf(`{"blob":%q}`, largePayload))})
+	if got := recLarge.Header().Get("Content-Length"); got != fmt.Sprintf("%d", recLarge.Body.Len()) {
+		t.Fatalf("large Content-Length = %q, body len = %d", got, recLarge.Body.Len())
+	}
+
+	recErr := httptest.NewRecorder()
+	jsonOut(recErr, 200, map[string]any{"bad": make(chan int)})
+	if recErr.Code != http.StatusInternalServerError {
+		t.Fatalf("encode error status = %d, want 500", recErr.Code)
+	}
+	if got := recErr.Header().Get("Content-Type"); got != "application/json" {
+		t.Fatalf("encode error Content-Type = %q, want application/json", got)
+	}
+	if got := recErr.Header().Get("Content-Length"); got != fmt.Sprintf("%d", recErr.Body.Len()) {
+		t.Fatalf("encode error Content-Length = %q, body len = %d", got, recErr.Body.Len())
+	}
+	var errReply Reply
+	if err := json.Unmarshal(recErr.Body.Bytes(), &errReply); err != nil || errReply.Error == nil || errReply.Error.Code != "internal_error" {
+		t.Fatalf("encode error body = %q, err = %v", recErr.Body.String(), err)
 	}
 }

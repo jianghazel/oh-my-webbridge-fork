@@ -8,7 +8,10 @@ import { bundle, firefoxApi } from "./fixtures/firefox-api.mjs";
 // encrypted connections before it connects with a token alone. Test files run
 // in parallel, and tests/sdk.test.mjs serves its own daemon on that port, so
 // /ping answers here without the network unless a test mocks fetch.
-globalThis.fetch = async () => new Response(null, { status: 404 });
+globalThis.fetch = async (input) =>
+  typeof input === "string" && input.endsWith(".png")
+    ? new Response(new Uint8Array([1]), { status: 200 })
+    : new Response(null, { status: 404 });
 
 const token = "c".repeat(64);
 // Starts the Firefox background against fake APIs and a fake daemon socket

@@ -18,9 +18,12 @@ import (
 	"regexp"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/coder/websocket"
@@ -44,10 +47,10 @@ type Server struct {
 	SkillsStatus  func() any
 	RefreshSkills func() (any, error)
 	admitted      chan struct{}
-	ordinary  map[string]chan struct{}
-	artifacts chan struct{}
-	uploads   uploadBudget
-	pairing   pairing
+	ordinary      map[string]chan struct{}
+	artifacts     chan struct{}
+	uploads       uploadBudget
+	pairing       pairing
 	// Channel holds the keys of encrypted extension connections. Without
 	// it the daemon accepts only unencrypted (omw.v1) connections.
 	Channel *ChannelKeys
@@ -71,7 +74,46 @@ func New(c config.Config) *Server {
 	return s
 }
 
-var sessionPattern = regexp.MustCompile(`^[\pL\pN_.-]{1,96}$`)
+var jsonBufPool = sync.Pool{
+	New: func() any { return bytes.NewBuffer(make([]byte, 0, 512)) },
+}
+
+func validSession(s string) bool {
+	if s == "" {
+		return false
+	}
+	ascii := true
+	for i := 0; i < len(s); i++ {
+		b := s[i]
+		if b >= 0x80 {
+			ascii = false
+			break
+		}
+		if (b < 'a' || b > 'z') && (b < 'A' || b > 'Z') && (b < '0' || b > '9') && b != '_' && b != '.' && b != '-' {
+			return false
+		}
+	}
+	if ascii {
+		return len(s) <= 96
+	}
+	runes := 0
+	for i := 0; i < len(s); {
+		r, w := utf8.DecodeRuneInString(s[i:])
+		if r == utf8.RuneError && w == 1 {
+			return false
+		}
+		runes++
+		if runes > 96 {
+			return false
+		}
+		if !unicode.IsLetter(r) && !unicode.IsNumber(r) && r != '_' && r != '.' && r != '-' {
+			return false
+		}
+		i += w
+	}
+	return true
+}
+
 var chromeOrigin = regexp.MustCompile(`^chrome-extension://[a-p]{32}$`)
 
 // Firefox assigns each installation a random UUID host.
@@ -228,14 +270,66 @@ func (s *Server) Handler() http.Handler {
 	})
 }
 func jsonOut(w http.ResponseWriter, code int, v any) {
+	buf := jsonBufPool.Get().(*bytes.Buffer)
+	buf.Reset()
+	defer func() {
+		if buf.Cap() <= 64<<10 {
+			buf.Reset()
+			jsonBufPool.Put(buf)
+		}
+	}()
+	if err := json.NewEncoder(buf).Encode(v); err != nil {
+		const fallback = "{\"error\":{\"code\":\"internal_error\",\"message\":\"failed to encode JSON response\"}}\n"
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Content-Length", strconv.Itoa(len(fallback)))
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = io.WriteString(w, fallback)
+		return
+	}
 	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Content-Length", strconv.Itoa(buf.Len()))
 	w.WriteHeader(code)
-	_ = json.NewEncoder(w).Encode(v)
+	_, _ = w.Write(buf.Bytes())
 }
+
+type statusMemory struct {
+	Goroutines     int    `json:"goroutines"`
+	HeapAllocBytes uint64 `json:"heap_alloc_bytes"`
+	HeapSysBytes   uint64 `json:"heap_sys_bytes"`
+	PeakRSSBytes   int64  `json:"peak_rss_bytes"`
+}
+
+type statusReply struct {
+	Browsers           any          `json:"browsers"`
+	ExtensionConnected bool         `json:"extension_connected"`
+	Inflight           int          `json:"inflight"`
+	Memory             statusMemory `json:"memory"`
+	NativeCDP          bool         `json:"native_cdp"`
+	Protocol           int          `json:"protocol"`
+	Running            bool         `json:"running"`
+	UptimeSeconds      int          `json:"uptime_seconds"`
+	Version            string       `json:"version"`
+}
+
 func (s *Server) status(w http.ResponseWriter, r *http.Request) {
 	var mem runtime.MemStats
 	runtime.ReadMemStats(&mem)
-	jsonOut(w, 200, map[string]any{"running": true, "version": Version, "protocol": Protocol, "extension_connected": s.Hub.Connected(), "browsers": s.Hub.Browsers(), "inflight": s.Hub.Inflight(), "uptime_seconds": int(time.Since(s.Started).Seconds()), "native_cdp": s.Config.CDP != "", "memory": map[string]any{"heap_alloc_bytes": mem.HeapAlloc, "heap_sys_bytes": mem.HeapSys, "peak_rss_bytes": peakRSS(), "goroutines": runtime.NumGoroutine()}})
+	jsonOut(w, 200, statusReply{
+		Browsers:           s.Hub.Browsers(),
+		ExtensionConnected: s.Hub.Connected(),
+		Inflight:           s.Hub.Inflight(),
+		Memory: statusMemory{
+			Goroutines:     runtime.NumGoroutine(),
+			HeapAllocBytes: mem.HeapAlloc,
+			HeapSysBytes:   mem.HeapSys,
+			PeakRSSBytes:   peakRSS(),
+		},
+		NativeCDP:     s.Config.CDP != "",
+		Protocol:      Protocol,
+		Running:       true,
+		UptimeSeconds: int(time.Since(s.Started).Seconds()),
+		Version:       Version,
+	})
 }
 
 // commandBody is the body of POST /command. Its timeoutMs hides the one of
@@ -267,11 +361,12 @@ func (s *Server) command(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	cmd := body.Command
-	if err := d.Decode(new(any)); err != io.EOF {
+	var extra json.RawMessage
+	if err := d.Decode(&extra); err != io.EOF {
 		jsonOut(w, 400, Reply{Error: &Fault{"invalid_request", "expected one JSON object"}})
 		return
 	}
-	if !sessionPattern.MatchString(cmd.Session) || cmd.Action == "" {
+	if !validSession(cmd.Session) || cmd.Action == "" {
 		jsonOut(w, 400, Reply{Error: &Fault{"invalid_request", "action and session (1–96 letters, digits, _, ., -) required"}})
 		return
 	}
@@ -497,7 +592,7 @@ type channelViolation struct{ reason string }
 func (v *channelViolation) Error() string { return v.reason }
 
 // maxHello bounds the hello frame by the largest hello that checkHello
-// accepts: MaxSessions names of up to 96 characters (sessionPattern), at most
+// accepts: MaxSessions names of up to 96 characters (validSession), at most
 // utf8.UTFMax bytes each, with two quotes and a comma per name, and a
 // browserVersion of up to 128 bytes. 4 KiB covers the other fields and their
 // names. The extensions encode the hello with JSON.stringify, which leaves
@@ -570,7 +665,7 @@ func checkHello(hello Packet, browser string) string {
 		return "hello lists more than 128 sessions"
 	}
 	for _, name := range hello.Sessions {
-		if !sessionPattern.MatchString(name) {
+		if !validSession(name) {
 			return "hello lists an invalid session name"
 		}
 	}

@@ -73,6 +73,8 @@ export type Args = {
   interactive?: boolean;
   compact?: boolean;
   maxDepth?: number;
+  maxLines?: number;
+  maxChars?: number;
   steps?: { action: string; args?: Args }[];
   data?: JsonObject;
   ms?: number;
@@ -111,6 +113,14 @@ export function fault(error: object | string | number | boolean | null | undefin
 export function stringArg(value: string | undefined, name: string): string {
   if (typeof value !== "string" || !value) fail("invalid_args", `${name} is required`);
   return value;
+}
+export function snapshotLimits(args: Args): [number, number] {
+  const { maxLines = 4000, maxChars = 192_000 } = args;
+  if (!Number.isSafeInteger(maxLines) || maxLines < 1 || maxLines > 4000)
+    fail("invalid_args", "maxLines must be an integer from 1 to 4000");
+  if (!Number.isSafeInteger(maxChars) || maxChars < 256 || maxChars > 192_000)
+    fail("invalid_args", "maxChars must be an integer from 256 to 192000");
+  return [maxLines, maxChars];
 }
 export function idleWindow(idle: Args["idle"]): number | undefined {
   if (idle === undefined) return undefined;
@@ -177,8 +187,12 @@ export function batchSteps(steps: Args["steps"]): NonNullable<Args["steps"]> {
           stringArg(args.from, "from");
           stringArg(args.to, "to");
           break;
+        case "snapshot":
+          snapshotLimits(args);
+          break;
         case "find":
           stringArg(args.query, "query");
+          snapshotLimits(args);
           break;
         case "send_keys":
           stringArg(args.keys ?? args.key, "keys");
