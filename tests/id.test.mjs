@@ -52,3 +52,13 @@ test("snowflake IDs increase when a millisecond runs out or the clock goes back"
   }
   assert.equal(previous >> 22n, 1001n, "IDs past 4096 in a millisecond use the next one");
 });
+
+test("snapshotGeneration emits short base-36 tags with a per-boot prefix and monotonic counter", async (t) => {
+  const { snapshotGeneration } = await generator(t);
+  const first = snapshotGeneration();
+  const second = snapshotGeneration();
+  assert.match(first, /^[0-9a-z]{3,}$/u);
+  assert.equal(first.slice(0, 2), second.slice(0, 2));
+  assert.equal(first.slice(2), "0");
+  assert.equal(second.slice(2), "1");
+});

@@ -71,16 +71,16 @@ description: 指令端點、每個瀏覽器動作、選擇器語法與錯誤碼�
 
 傳入 `selector` 可讀取符合元素的無障礙子樹，也可用 `@e` 參照指定元素。`compact: true` 會略過未命名的容器與重複文字。`interactive: true` 會列出控制項，包括 ARIA 選項、開關與樹狀清單項目。
 
-| 動作            | 引數                                                    | 備註                                                                                                                                                  |
-| --------------- | ------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `snapshot`      | `interactive`、`compact`、`maxDepth`、`selector`        | 帶有 `@e` 參照的無障礙樹，另含 `url`、`title`、`truncated`。深度上限為 64。輸出在 4000 個節點或 192000 個字元時停止。                                 |
-| `find`          | `query`、快照欄位                                       | 對快照各行做不分大小寫的搜尋。最多 100 筆符合。                                                                                                       |
-| `read_page`     | `offset`、`pageSize`                                    | 回傳 `url`、`title`、從 `document.body.innerText` 讀出的 `text` 片段、`complete` 與 `nextOffset`。                                                    |
-| `evaluate`      | `code`、`contextId`                                     | 執行一個運算式，並回傳 `{ type: "value", value }`。需要 `await` 時，使用非同步 IIFE。                                                                 |
-| `get`           | `selector`、`property`、`attribute`                     | `text`、`html`、`value`、`attr`、`count`、`box`、`styles`、`title`、`url`。                                                                           |
-| `is`            | `selector`、`property`                                  | `visible`、`enabled`、`checked`、`editable`。回傳布林值 `value`。                                                                                     |
-| `locate`        | `by`、`value`、`name`、`nth`、`cmd`、`text`、`property` | 依 `by`（`role`、`text`、`label`、`placeholder`、`alt`、`title`、`testid`、`css`、`xpath`）建立選擇器，並執行 `cmd`，這是一個元素動作，預設為 `get`。 |
-| `dialog_status` | 無                                                      | 以 `dialog` 回傳待處理的 JavaScript 對話框，或回傳 `null`。                                                                                           |
+| 動作            | 引數                                                                     | 備註                                                                                                                                                      |
+| --------------- | ------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `snapshot`      | `interactive`、`compact`、`maxDepth`、`maxLines`、`maxChars`、`selector` | 帶有 `@e` 參照的無障礙樹，另含 `url`、`title`、`truncated`。深度上限為 64。輸出在 `maxLines`（預設 4000）個節點或 `maxChars`（預設 192000）個字元時停止。 |
+| `find`          | `query`、快照欄位                                                        | 對快照各行做不分大小寫的搜尋。最多 100 筆符合。                                                                                                           |
+| `read_page`     | `offset`、`pageSize`                                                     | 回傳 `url`、`title`、從 `document.body.innerText` 讀出的 `text` 片段、`complete` 與 `nextOffset`。                                                        |
+| `evaluate`      | `code`、`contextId`                                                      | 執行一個運算式，並回傳 `{ type: "value", value }`。需要 `await` 時，使用非同步 IIFE。                                                                     |
+| `get`           | `selector`、`property`、`attribute`                                      | `text`、`html`、`value`、`attr`、`count`、`box`、`styles`、`title`、`url`。                                                                               |
+| `is`            | `selector`、`property`                                                   | `visible`、`enabled`、`checked`、`editable`。回傳布林值 `value`。                                                                                         |
+| `locate`        | `by`、`value`、`name`、`nth`、`cmd`、`text`、`property`                  | 依 `by`（`role`、`text`、`label`、`placeholder`、`alt`、`title`、`testid`、`css`、`xpath`）建立選擇器，並執行 `cmd`，這是一個元素動作，預設為 `get`。     |
+| `dialog_status` | 無                                                                       | 以 `dialog` 回傳待處理的 JavaScript 對話框，或回傳 `null`。                                                                                               |
 
 ## 輸入 [#input]
 

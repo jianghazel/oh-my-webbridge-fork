@@ -5,10 +5,10 @@
 // the last snapshot live in this world, keyed by a per-snapshot generation: a
 // replaced document takes them along, and a page restored from the
 // back-forward cache drops them.
-import { snowflake } from "../id.js";
+import { snapshotGeneration } from "../id.js";
 import { readChunk, readRange } from "../page-read.js";
 import { resolveElements } from "../locators.js";
-import { fail, fault, idleWindow, stringArg, type Json } from "../protocol.js";
+import { fail, fault, idleWindow, snapshotLimits, stringArg, type Json } from "../protocol.js";
 import {
   checkGetProperty,
   checkStorageCommand,
@@ -34,9 +34,7 @@ const interactiveRoles = new Set([
   "switch",
   "treeitem",
 ]);
-const maxLines = 4000;
 const maxStoredRefs = 8000;
-const maxBytes = 192_000;
 const maxText = 1000;
 // Elements that never render content.
 const skipped = new Set([
@@ -250,7 +248,19 @@ const keyCodes = new Map([
   ["a", 65],
 ]);
 
-type Entry = { node: Node; role: string };
+const wrapperRoles = new Set(["generic", "none", "presentation"]);
+const compactTextRoles = new Set([
+  "paragraph",
+  "listitem",
+  "blockquote",
+  "caption",
+  "code",
+  "definition",
+  "term",
+  "time",
+  "status",
+]);
+type Entry = { node: Node; role: string; inlineName?: string };
 type Point = { x: number; y: number; target: Element };
 type Pointer = {
   x: number;
@@ -568,20 +578,39 @@ function walkTree(
     const role = ancestor ? undefined : roleOf(node);
     let next = depth;
     let nextParent = parentName;
+    let foldedSingleText = false;
     if (nodeShown && role && !(style.display === "contents" && role === "generic")) {
       const name = accessibleName(node, role);
       const collapsedWrapper =
         compact &&
-        role === "generic" &&
+        wrapperRoles.has(role) &&
         !name &&
         valueOf(node, role) === undefined &&
         !propsOf(node, role);
+      let inlineText: string | undefined;
+      if (
+        compact &&
+        !collapsedWrapper &&
+        compactTextRoles.has(role) &&
+        !name &&
+        valueOf(node, role) === undefined &&
+        !propsOf(node, role)
+      ) {
+        const rawChildren = flatChildren(node).filter(
+          (c) => !(c instanceof Text && !collapse(c.data)),
+        );
+        if (rawChildren.length === 1 && rawChildren[0] instanceof Text) {
+          inlineText = collapse(rawChildren[0].data).slice(0, maxText);
+          foldedSingleText = Boolean(inlineText);
+        }
+      }
       if (!collapsedWrapper) {
-        stopped = !visit({ node, role }, depth);
+        stopped = !visit({ node, role, ...(inlineText ? { inlineName: inlineText } : {}) }, depth);
         next = depth + 1;
-        nextParent = name;
+        nextParent = inlineText ?? name;
       }
     }
+    if (foldedSingleText) return;
     if (leaves.has(tag)) return;
     // A closed details element renders only its summary.
     const children =
@@ -804,10 +833,11 @@ function propsOf(element: Element, role: string): string {
 
 // Same line format, reference numbering and limits as extension/src/snapshot.ts.
 function snapshot(args: PageArgs, keepRefs = false): { tree: string; truncated: boolean } {
+  const [lineLimit, charLimit] = snapshotLimits(args);
   const root = args.selector ? located(args.selector)[0] : undefined;
   if (args.selector && !root) fail("element_missing", "snapshot root not found");
   if (!args.selector && !keepRefs) clearRefs();
-  generation = snowflake();
+  generation = snapshotGeneration();
   const lines: string[] = [];
   let size = 0;
   let truncated = false;
@@ -818,7 +848,7 @@ function snapshot(args: PageArgs, keepRefs = false): { tree: string; truncated: 
         interactiveRoles.has(entry.role) ||
         (entry.role === "option" && !(entry.node instanceof HTMLOptionElement));
       if (args.interactive && !isInteractive) return true;
-      if (lines.length >= maxLines || size >= maxBytes) {
+      if (lines.length >= lineLimit || size >= charLimit) {
         truncated = true;
         return false;
       }
@@ -830,7 +860,7 @@ function snapshot(args: PageArgs, keepRefs = false): { tree: string; truncated: 
       }
       const element =
         entry.node instanceof Element && entry.role !== "RootWebArea" ? entry.node : undefined;
-      const name = nameOf(entry);
+      const name = entry.inlineName ?? nameOf(entry);
       const value = element ? valueOf(element, entry.role) : undefined;
       const props = element ? propsOf(element, entry.role) : "";
       const line =

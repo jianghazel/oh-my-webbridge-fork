@@ -2346,3 +2346,70 @@ test("Chrome batch wait idle follows tab switches inside the batch", async (t) =
   assert.equal(out.results.length, 3);
   assert.ok(Date.now() - startedAt >= 100);
 });
+
+test("compact snapshot folds single-StaticText leaf containers, enforces maxLines/maxChars, and reuses tab metadata", async (t) => {
+  const f = await borrowFixture(t);
+  await f.borrow("task");
+  let tabGets = 0;
+  const origGet = globalThis.chrome.tabs.get;
+  globalThis.chrome.tabs.get = async (id) => {
+    tabGets++;
+    return origGet(id);
+  };
+  reply({
+    "Accessibility.getFullAXTree": () => ({
+      nodes: [
+        {
+          nodeId: "1",
+          ignored: false,
+          role: { value: "RootWebArea" },
+          name: { value: "Doc" },
+          backendDOMNodeId: 1,
+          childIds: ["2", "4"],
+        },
+        {
+          nodeId: "2",
+          ignored: false,
+          role: { value: "paragraph" },
+          backendDOMNodeId: 2,
+          childIds: ["3"],
+        },
+        {
+          nodeId: "3",
+          ignored: false,
+          role: { value: "StaticText" },
+          name: { value: "Row 0" },
+          backendDOMNodeId: 3,
+        },
+        {
+          nodeId: "4",
+          ignored: false,
+          role: { value: "listitem" },
+          backendDOMNodeId: 4,
+          childIds: ["5"],
+        },
+        {
+          nodeId: "5",
+          ignored: false,
+          role: { value: "StaticText" },
+          name: { value: "Item A" },
+          backendDOMNodeId: 5,
+        },
+      ],
+    }),
+  });
+  const snap = await f.run("task", "snapshot", { compact: true });
+  assert.equal(tabGets, 1, "snapshot reuses the tab already fetched by tabFor");
+  assert.equal(snap.truncated, false);
+  const lines = snap.tree.split("\n");
+  assert.equal(lines.length, 3);
+  assert.match(lines[1], /^  @e[0-9a-z]{3,}\.1 paragraph "Row 0"$/u);
+  assert.match(lines[2], /^  @e[0-9a-z]{3,}\.2 listitem "Item A"$/u);
+
+  const capped = await f.run("task", "snapshot", { compact: true, maxLines: 2 });
+  assert.equal(capped.truncated, true);
+  assert.equal(capped.tree.split("\n").length, 2);
+
+  await assert.rejects(f.run("task", "snapshot", { maxLines: 0 }), { code: "invalid_args" });
+  await assert.rejects(f.run("task", "snapshot", { maxChars: 100 }), { code: "invalid_args" });
+});
