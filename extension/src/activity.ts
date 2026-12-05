@@ -16,6 +16,7 @@ type Tab = {
   target?: Rect;
   settle?: ReturnType<typeof setTimeout>;
   painted: boolean;
+  paintGen: number;
   pendingKey?: string;
   lastKey?: string;
   lastPaintAt?: number;
@@ -26,6 +27,7 @@ type Tab = {
 let favicon: Promise<string> | undefined;
 async function loadFavicon(): Promise<string> {
   const response = await fetch(chrome.runtime.getURL("icons/toolbar-live-32.png"));
+  if (!response.ok) throw new Error(`favicon HTTP ${response.status}`);
   const bytes = new Uint8Array(await response.arrayBuffer());
   let binary = "";
   for (const byte of bytes) binary += String.fromCharCode(byte);
@@ -78,6 +80,13 @@ function state(tab: Tab, extra: Partial<Drawn> = {}): Drawn {
   };
 }
 
+function invalidateCache(tab: Tab): void {
+  tab.paintGen++;
+  tab.pendingKey = undefined;
+  tab.lastKey = undefined;
+  tab.lastPaintAt = undefined;
+}
+
 function visualKey(tabId: number, value: Drawn): string {
   const rect = value.target;
   const rectKey = rect ? `${rect.x},${rect.y},${rect.width},${rect.height}` : "";
@@ -87,23 +96,27 @@ function visualKey(tabId: number, value: Drawn): string {
 async function paint(tabId: number, value: Drawn, key?: string): Promise<void> {
   if (!painter) return;
   const tab = tabs.get(tabId);
-  if (tab && key) tab.pendingKey = key;
+  const gen = tab ? ++tab.paintGen : 0;
+  if (tab) tab.pendingKey = key;
   try {
-    favicon ??= loadFavicon();
+    favicon ??= loadFavicon().catch((err) => {
+      favicon = undefined;
+      throw err;
+    });
     const icon = await favicon;
     const hidden = capturing.has(tabId) ? { hidden: true } : {};
     const applied = await painter(tabId, { ...value, ...hidden, favicon: icon });
     const current = tabs.get(tabId);
-    if (current && key) {
-      if (current.pendingKey === key) current.pendingKey = undefined;
-      if (applied !== false) {
+    if (current && current.paintGen === gen) {
+      current.pendingKey = undefined;
+      if (key && applied !== false) {
         current.lastKey = key;
         current.lastPaintAt = Date.now();
       }
     }
   } catch (error) {
     const current = tabs.get(tabId);
-    if (current && key && current.pendingKey === key) current.pendingKey = undefined;
+    if (current && current.paintGen === gen) current.pendingKey = undefined;
     // The layer is decoration, so a closed, restricted or detached tab loses
     // nothing but the layer.
     console.warn(`activity layer on tab ${tabId}`, (error as Error).message);
@@ -156,7 +169,7 @@ function sync(): void {
   for (const [tabId, owner] of current) {
     const tab = tabs.get(tabId);
     if (tab && tab.session === owner.session) continue;
-    tabs.set(tabId, { ...owner, busy: 0, painted: false });
+    tabs.set(tabId, { ...owner, busy: 0, painted: false, paintGen: 0 });
     refresh(tabId, true);
   }
   publish();
@@ -182,8 +195,7 @@ export function startActivity(paintWith: Painter): void {
     if (next === enabled) return;
     enabled = next;
     for (const [tabId, tab] of tabs) {
-      tab.pendingKey = undefined;
-      tab.lastKey = undefined;
+      invalidateCache(tab);
       if (enabled) refresh(tabId, true);
       else if (tab.painted) {
         tab.painted = false;
@@ -195,10 +207,7 @@ export function startActivity(paintWith: Painter): void {
   chrome.tabs.onUpdated.addListener((tabId, change) => {
     if (change.status === "complete") {
       const tab = tabs.get(tabId);
-      if (tab) {
-        tab.pendingKey = undefined;
-        tab.lastKey = undefined;
-      }
+      if (tab) invalidateCache(tab);
       refresh(tabId, true);
     }
   });
@@ -252,8 +261,7 @@ export async function withoutLayer<T>(tabId: number, capture: () => Promise<T>):
   try {
     const tab = tabs.get(tabId);
     if (tab?.painted) {
-      tab.pendingKey = undefined;
-      tab.lastKey = undefined;
+      invalidateCache(tab);
       await paint(tabId, state(tab));
     }
     return await capture();
@@ -263,8 +271,7 @@ export async function withoutLayer<T>(tabId: number, capture: () => Promise<T>):
     else capturing.delete(tabId);
     const tab = tabs.get(tabId);
     if (tab?.painted) {
-      tab.pendingKey = undefined;
-      tab.lastKey = undefined;
+      invalidateCache(tab);
       refresh(tabId, true);
     }
   }
@@ -275,7 +282,6 @@ export async function releaseLayer(tabId: number): Promise<void> {
   const tab = tabs.get(tabId);
   if (!tab?.painted) return;
   tab.painted = false;
-  tab.pendingKey = undefined;
-  tab.lastKey = undefined;
+  invalidateCache(tab);
   await paint(tabId, { ...state(tab), show: false });
 }
