@@ -2215,6 +2215,75 @@ test("Chrome snapshot drops InlineTextBox, supports compact mode, expands intera
   assert.match(interactive.tree, /option "80 MHz" \[selected=true\]/);
 });
 
+test("compact snapshot folds single-StaticText leaf containers, inherits child backendDOMNodeId fallback, enforces maxLines/maxChars, and reuses tab metadata", async (t) => {
+  const f = await borrowFixture(t);
+  await f.borrow("task");
+  let tabGets = 0;
+  const origGet = globalThis.chrome.tabs.get;
+  globalThis.chrome.tabs.get = async (id) => {
+    tabGets++;
+    return origGet(id);
+  };
+  t.after(() => {
+    globalThis.chrome.tabs.get = origGet;
+  });
+  reply({
+    "Accessibility.getFullAXTree": () => ({
+      nodes: [
+        {
+          nodeId: "1",
+          ignored: false,
+          role: { value: "RootWebArea" },
+          name: { value: "Doc" },
+          backendDOMNodeId: 1,
+          childIds: ["2", "4"],
+        },
+        {
+          nodeId: "2",
+          ignored: false,
+          role: { value: "paragraph" },
+          backendDOMNodeId: 2,
+          childIds: ["3"],
+        },
+        {
+          nodeId: "3",
+          ignored: false,
+          role: { value: "StaticText" },
+          name: { value: "Row 0" },
+          backendDOMNodeId: 3,
+        },
+        {
+          nodeId: "4",
+          ignored: false,
+          role: { value: "listitem" },
+          childIds: ["5"],
+        },
+        {
+          nodeId: "5",
+          ignored: false,
+          role: { value: "StaticText" },
+          name: { value: "Item A" },
+          backendDOMNodeId: 5,
+        },
+      ],
+    }),
+  });
+  const snap = await f.run("task", "snapshot", { compact: true });
+  assert.equal(tabGets, 1, "snapshot reuses the tab already fetched by tabFor");
+  assert.equal(snap.truncated, false);
+  const lines = snap.tree.split("\n");
+  assert.equal(lines.length, 3);
+  assert.match(lines[1], /^  @e[0-9a-z]{3,}\.1 paragraph "Row 0"$/u);
+  assert.match(lines[2], /^  @e[0-9a-z]{3,}\.2 listitem "Item A"$/u);
+
+  const capped = await f.run("task", "snapshot", { compact: true, maxLines: 2 });
+  assert.equal(capped.truncated, true);
+  assert.equal(capped.tree.split("\n").length, 2);
+
+  await assert.rejects(f.run("task", "snapshot", { maxLines: 0 }), { code: "invalid_args" });
+  await assert.rejects(f.run("task", "snapshot", { maxChars: 100 }), { code: "invalid_args" });
+});
+
 test("Chrome same-document fragment navigate waits for the fragment update and preserves @e references", async (t) => {
   const f = await borrowFixture(t);
   await f.borrow("task");
@@ -2347,69 +2416,55 @@ test("Chrome batch wait idle follows tab switches inside the batch", async (t) =
   assert.ok(Date.now() - startedAt >= 100);
 });
 
-test("compact snapshot folds single-StaticText leaf containers, enforces maxLines/maxChars, and reuses tab metadata", async (t) => {
+test("Chrome point retries transient covered elements within a short window", async (t) => {
   const f = await borrowFixture(t);
   await f.borrow("task");
-  let tabGets = 0;
-  const origGet = globalThis.chrome.tabs.get;
-  globalThis.chrome.tabs.get = async (id) => {
-    tabGets++;
-    return origGet(id);
-  };
+  const snap = await f.run("task", "snapshot", {});
+  const ref = snap.tree.match(/@e[a-z0-9]+\.\d+/u)[0];
+  let checks = 0;
   reply({
-    "Accessibility.getFullAXTree": () => ({
-      nodes: [
-        {
-          nodeId: "1",
-          ignored: false,
-          role: { value: "RootWebArea" },
-          name: { value: "Doc" },
-          backendDOMNodeId: 1,
-          childIds: ["2", "4"],
-        },
-        {
-          nodeId: "2",
-          ignored: false,
-          role: { value: "paragraph" },
-          backendDOMNodeId: 2,
-          childIds: ["3"],
-        },
-        {
-          nodeId: "3",
-          ignored: false,
-          role: { value: "StaticText" },
-          name: { value: "Row 0" },
-          backendDOMNodeId: 3,
-        },
-        {
-          nodeId: "4",
-          ignored: false,
-          role: { value: "listitem" },
-          backendDOMNodeId: 4,
-          childIds: ["5"],
-        },
-        {
-          nodeId: "5",
-          ignored: false,
-          role: { value: "StaticText" },
-          name: { value: "Item A" },
-          backendDOMNodeId: 5,
-        },
-      ],
-    }),
+    "Runtime.callFunctionOn": ({ functionDeclaration }) => {
+      if (functionDeclaration.includes("isConnected"))
+        return { result: { type: "boolean", value: true } };
+      checks++;
+      return {
+        result:
+          checks === 1 ? { type: "string", value: "covered" } : { type: "boolean", value: true },
+      };
+    },
+    "DOM.getContentQuads": () => ({ quads: [[10, 10, 30, 10, 30, 30, 10, 30]] }),
   });
-  const snap = await f.run("task", "snapshot", { compact: true });
-  assert.equal(tabGets, 1, "snapshot reuses the tab already fetched by tabFor");
-  assert.equal(snap.truncated, false);
-  const lines = snap.tree.split("\n");
-  assert.equal(lines.length, 3);
-  assert.match(lines[1], /^  @e[0-9a-z]{3,}\.1 paragraph "Row 0"$/u);
-  assert.match(lines[2], /^  @e[0-9a-z]{3,}\.2 listitem "Item A"$/u);
+  await f.run("task", "click", { selector: ref });
+  assert.equal(checks, 2);
+  assert.ok(f.calls.some((c) => c.method === "Input.dispatchMouseEvent"));
+});
 
-  const capped = await f.run("task", "snapshot", { compact: true, maxLines: 2 });
-  assert.equal(capped.truncated, true);
-  assert.equal(capped.tree.split("\n").length, 2);
+test("Chrome wait respects args.timeoutMs and supports args.ms", async (t) => {
+  const f = await borrowFixture(t);
+  await f.borrow("task");
 
-  await assert.rejects(f.run("task", "snapshot", { maxLines: 0 }), { code: "invalid_args" });
-  await assert.rejects(f.run("task", "snapshot", { maxChars: 100 }), { code: "invalid_args" });
+  // args.timeoutMs caps the wait step before a longer outer request deadline.
+  const { budget: longBudget } = deadlineBudget(t, 5000);
+  const startedAt = Date.now();
+  await assert.rejects(
+    f.m.execute(
+      { session: "task", action: "wait", args: { url: "*nomatch*", timeoutMs: 250 } },
+      longBudget,
+    ),
+    { code: "wait_timeout" },
+  );
+  assert.ok(Date.now() - startedAt < 1500);
+
+  // args.ms waits for the requested delay and rejects invalid combinations.
+  const delayStart = Date.now();
+  assert.deepEqual(await f.run("task", "wait", { ms: 60 }), { success: true });
+  assert.ok(Date.now() - delayStart >= 50);
+
+  await assert.rejects(f.run("task", "wait", { ms: 60, text: "ready" }), { code: "invalid_args" });
+  await assert.rejects(f.run("task", "wait", { ms: 0 }), { code: "invalid_args" });
+  const { budget: shortBudget } = deadlineBudget(t, 700);
+  await assert.rejects(
+    f.m.execute({ session: "task", action: "wait", args: { ms: 2000 } }, shortBudget),
+    { code: "wait_timeout" },
+  );
 });
