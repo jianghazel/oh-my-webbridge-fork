@@ -1456,6 +1456,8 @@ test("visiblePageText strips multi-side inset, zero-scale, SVG defs, ARIA, and s
       contentVisibility: "visible",
       transform: "none",
       scale: "none",
+      textIndent: "0px",
+      whiteSpace: "normal",
       ...style,
     },
   });
@@ -1529,6 +1531,18 @@ test("visiblePageText strips multi-side inset, zero-scale, SVG defs, ARIA, and s
         rect: { left: -9999, top: -1200, right: -9899, bottom: -1180, width: 100, height: 20 },
         children: [makeText("CANARY_OFFSCREEN")],
       }),
+      makeEl("TR", {
+        style: { display: "table-row" },
+        children: [
+          makeEl("TD", { style: { display: "table-cell" }, children: [makeText("SKU-01")] }),
+          makeEl("TD", { style: { display: "table-cell" }, children: [makeText("$42.00")] }),
+        ],
+      }),
+      makeEl("P", {
+        style: { overflowX: "hidden", whiteSpace: "nowrap", textIndent: "-9999px" },
+        rect: { left: 0, top: 200, right: 600, bottom: 224, width: 600, height: 24 },
+        children: [makeText("CANARY_TEXT_INDENT")],
+      }),
       makeEl("DIV", {
         shadowChildren: [makeEl("P", { children: [makeText("Shadow Invoice 42")] })],
       }),
@@ -1536,7 +1550,8 @@ test("visiblePageText strips multi-side inset, zero-scale, SVG defs, ARIA, and s
   });
 
   const extracted = visiblePageText(body);
-  assert.equal(rectReads, 4, "only clipped or positioned elements query getBoundingClientRect()");
+  assert.equal(rectReads, 5, "only clipped or positioned elements query getBoundingClientRect()");
+  assert.match(extracted, /SKU-01 \$42\.00/u);
   assert.match(extracted, /Paragraph 49/u);
   assert.match(extracted, /Scrolled Top Header/u);
   assert.match(extracted, /Rotated Badge/u);
@@ -1555,6 +1570,7 @@ test("visiblePageText strips multi-side inset, zero-scale, SVG defs, ARIA, and s
     "CANARY_SVG_DEFS",
     "CANARY_1PX_OVERFLOW",
     "CANARY_OFFSCREEN",
+    "CANARY_TEXT_INDENT",
   ]) {
     assert.equal(extracted.includes(canary), false, `leaked ${canary}`);
   }
