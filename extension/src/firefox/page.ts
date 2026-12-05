@@ -1316,21 +1316,27 @@ function deepest(hit: Element, x: number, y: number): Element {
   }
 }
 // Same visibility rule as Chrome: the center of the element's visible part
-// must hit the element or one of its descendants.
-function pointFor(element: Element): Point {
-  element.scrollIntoView({ block: "nearest", inline: "nearest", behavior: "instant" });
-  const box = element.getBoundingClientRect();
-  const x = (Math.max(0, box.left) + Math.min(box.right, window.innerWidth)) / 2;
-  const y = (Math.max(0, box.top) + Math.min(box.bottom, window.innerHeight)) / 2;
+// must hit the element or one of its descendants. Transient reflows or
+// transitions in SPAs can briefly cover a target, so retry within a short
+// bounded window before failing.
+async function pointFor(element: Element): Promise<Point> {
   const root = element.getRootNode();
-  const hit =
-    (root instanceof ShadowRoot ? root.elementFromPoint(x, y) : null) ??
-    document.elementFromPoint(x, y);
-  if (!box.width || !box.height)
-    fail("element_hidden", "element has no box: it is not rendered or has no size");
-  if (!hit || !(hit === element || element.contains(hit)))
-    fail("element_action_failed", "element is covered: another element is at its center");
-  return { x, y, target: deepest(hit, x, y) };
+  for (let attempt = 0; ; attempt++) {
+    element.scrollIntoView({ block: "nearest", inline: "nearest", behavior: "instant" });
+    const box = element.getBoundingClientRect();
+    const x = (Math.max(0, box.left) + Math.min(box.right, window.innerWidth)) / 2;
+    const y = (Math.max(0, box.top) + Math.min(box.bottom, window.innerHeight)) / 2;
+    const hit =
+      (root instanceof ShadowRoot ? root.elementFromPoint(x, y) : null) ??
+      document.elementFromPoint(x, y);
+    if (!box.width || !box.height)
+      fail("element_hidden", "element has no box: it is not rendered or has no size");
+    if (hit && (hit === element || element.contains(hit)))
+      return { x, y, target: deepest(hit, x, y) };
+    if (attempt >= 6)
+      fail("element_action_failed", "element is covered: another element is at its center");
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
 }
 function pointAt(x: number | undefined, y: number | undefined): Point {
   if (x === undefined || y === undefined || !Number.isFinite(x) || !Number.isFinite(y))
@@ -1384,10 +1390,10 @@ function focusFrom(target: Element): void {
   const active = deepActive();
   if (active instanceof HTMLElement && active !== document.body) active.blur();
 }
-function click(args: PageArgs, count: number): Json {
+async function click(args: PageArgs, count: number): Promise<Json> {
   const pressed = mouseButtons.get(args.button ?? "left");
   if (!pressed) fail("invalid_args", "button must be left, right or middle");
-  const point = args.selector ? pointFor(elementAt(args.selector)) : pointAt(args.x, args.y);
+  const point = args.selector ? await pointFor(elementAt(args.selector)) : pointAt(args.x, args.y);
   const { x, y, target } = point;
   moveTo(point);
   for (let detail = 1; detail <= count; detail++) {
@@ -1412,8 +1418,8 @@ function click(args: PageArgs, count: number): Json {
     fire(target, "dblclick", { x, y, button: 0, buttons: 0, detail: 2, related: null });
   return { success: true };
 }
-function hover(args: PageArgs): Json {
-  moveTo(pointFor(elementAt(stringArg(args.selector, "selector"))));
+async function hover(args: PageArgs): Promise<Json> {
+  moveTo(await pointFor(elementAt(stringArg(args.selector, "selector"))));
   return { success: true };
 }
 function scrollableFrom(start: Element, dx: number, dy: number): Element | undefined {
@@ -1493,7 +1499,7 @@ function wait(args: PageArgs): Json {
     fail("invalid_args", "wait idle does not support state: hidden");
   const hasOther = Boolean(args.selector || args.load || args.text || args.url);
   if (!hasOther && quietMs === undefined)
-    fail("invalid_args", "wait requires selector, expression, load, text, url or idle");
+    fail("invalid_args", "wait requires selector, expression, load, text, url, idle or ms");
   let matched = true;
   if (args.selector) {
     const node = located(args.selector)[0];

@@ -39,10 +39,13 @@ import {
   batchSteps,
   fail,
   fault,
-  idleWindow,
   nextPoll,
+  pause,
   stringArg,
+  validateWaitArgs,
+  waitBudget,
   waitCheck,
+  waitPause,
   type Args,
   type Budget,
   type Command,
@@ -328,15 +331,19 @@ async function point(
   tabId: number,
   selector: string,
   action: string,
+  budget: Budget,
 ): Promise<{ x: number; y: number }> {
   await sendRoot(tabId, "Emulation.setFocusEmulationEnabled", { enabled: true });
   try {
     // An element without a box has no point to act on; at a covered element's
-    // center another element would receive the input.
-    const reach = await onNode<"hidden" | "covered" | true>(
-      tabId,
-      selector,
-      `async function(){
+    // center another element would receive the input. Transient reflows or
+    // transitions in SPAs can briefly cover a target, so retry within a short
+    // bounded window before failing.
+    const checkReach = () =>
+      onNode<"hidden" | "covered" | true>(
+        tabId,
+        selector,
+        `async function(){
       const before=this.getBoundingClientRect();
       this.scrollIntoView({block:'nearest',inline:'nearest',behavior:'instant'});
       const after=this.getBoundingClientRect();
@@ -350,7 +357,15 @@ async function point(
       if(!hit||!(hit===this||this.contains(hit))) return 'covered';
       return true;
     }`,
-    );
+      );
+    let reach: "hidden" | "covered" | true = "covered";
+    for (let attempt = 0; attempt <= 6; attempt++) {
+      budget.check();
+      reach = await checkReach();
+      if (reach !== "covered") break;
+      if (attempt === 6 || budget.deadline - Date.now() <= 50) break;
+      await pause(50, budget.signal);
+    }
     if (reach === "hidden") fail("element_hidden", "element is hidden: it has no box");
     if (reach === "covered") fail("element_action_failed", "element is covered by another element");
     const result = await nodeCommand<{ quads: number[][] }>(tabId, selector, "DOM.getContentQuads");
@@ -874,7 +889,7 @@ async function run(command: Command, budget: Budget): Promise<object> {
     case "dblclick":
     case "mouse_click": {
       const p = args.selector
-        ? await point(tabId, args.selector, action)
+        ? await point(tabId, args.selector, action, budget)
         : { x: args.x!, y: args.y! };
       if (!Number.isFinite(p.x) || !Number.isFinite(p.y))
         fail("invalid_args", "selector or finite x/y coordinates required");
@@ -898,7 +913,7 @@ async function run(command: Command, budget: Budget): Promise<object> {
       return { success: true };
     }
     case "hover": {
-      const p = await point(tabId, stringArg(args.selector, "selector"), action);
+      const p = await point(tabId, stringArg(args.selector, "selector"), action, budget);
       budget.check();
       await mouse(tabId, "mouseMoved", p, "none");
       return { success: true };
@@ -1044,8 +1059,8 @@ async function run(command: Command, budget: Budget): Promise<object> {
       });
       return { success: true };
     case "drag": {
-      const from = await point(tabId, stringArg(args.from, "from"), action);
-      const to = await point(tabId, stringArg(args.to, "to"), action);
+      const from = await point(tabId, stringArg(args.from, "from"), action, budget);
+      const to = await point(tabId, stringArg(args.to, "to"), action, budget);
       budget.check();
       await mouse(tabId, "mouseMoved", from, "none");
       await mouse(tabId, "mousePressed", from);
@@ -1069,19 +1084,17 @@ async function run(command: Command, budget: Budget): Promise<object> {
       return { success: true };
     }
     case "wait": {
-      const quietMs = idleWindow(args.idle);
-      if (quietMs !== undefined && args.state === "hidden")
-        fail("invalid_args", "wait idle does not support state: hidden");
-      const hasOther = Boolean(
-        args.selector || args.expression || args.load || args.text || args.url,
-      );
-      if (!hasOther && quietMs === undefined)
-        fail("invalid_args", "wait requires selector, expression, load, text, url or idle");
+      const { quietMs, delayMs, hasOther } = validateWaitArgs(args);
+      const stepBudget = waitBudget(budget, args.timeoutMs);
+      if (delayMs !== undefined) {
+        await waitPause(stepBudget, delayMs);
+        return { success: true };
+      }
       if (quietMs === undefined) {
         for (;;) {
-          const matched = await waitCheck(budget, () => waitCondition(tabId, args));
+          const matched = await waitCheck(stepBudget, () => waitCondition(tabId, args));
           if (matched !== (args.state === "hidden")) return { success: true };
-          await nextPoll(budget);
+          await nextPoll(stepBudget);
         }
       }
       const netIdle = await watchNetworkIdle(tabId);
@@ -1110,7 +1123,7 @@ async function run(command: Command, budget: Budget): Promise<object> {
       })()`;
       try {
         for (;;) {
-          const settled = await waitCheck(budget, async () => {
+          const settled = await waitCheck(stepBudget, async () => {
             if (!(await evaluate<boolean>(tabId, installExpr))) return false;
             if (hasOther) {
               const cond = await waitCondition(tabId, args);
@@ -1120,7 +1133,7 @@ async function run(command: Command, budget: Budget): Promise<object> {
             return net.inflight === 0 && Date.now() - net.lastActivity >= quietMs;
           });
           if (settled) return { success: true };
-          await nextPoll(budget);
+          await nextPoll(stepBudget);
         }
       } finally {
         await evaluate(tabId, cleanupExpr).catch(() => {});
