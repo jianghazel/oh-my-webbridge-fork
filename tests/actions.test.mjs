@@ -2346,3 +2346,56 @@ test("Chrome batch wait idle follows tab switches inside the batch", async (t) =
   assert.equal(out.results.length, 3);
   assert.ok(Date.now() - startedAt >= 100);
 });
+
+test("Chrome point retries transient covered elements within a short window", async (t) => {
+  const f = await borrowFixture(t);
+  await f.borrow("task");
+  const snap = await f.run("task", "snapshot", {});
+  const ref = snap.tree.match(/@e[a-z0-9]+\.\d+/u)[0];
+  let checks = 0;
+  reply({
+    "Runtime.callFunctionOn": ({ functionDeclaration }) => {
+      if (functionDeclaration.includes("isConnected"))
+        return { result: { type: "boolean", value: true } };
+      checks++;
+      return {
+        result:
+          checks === 1 ? { type: "string", value: "covered" } : { type: "boolean", value: true },
+      };
+    },
+    "DOM.getContentQuads": () => ({ quads: [[10, 10, 30, 10, 30, 30, 10, 30]] }),
+  });
+  await f.run("task", "click", { selector: ref });
+  assert.equal(checks, 2);
+  assert.ok(f.calls.some((c) => c.method === "Input.dispatchMouseEvent"));
+});
+
+test("Chrome wait respects args.timeoutMs and supports args.ms", async (t) => {
+  const f = await borrowFixture(t);
+  await f.borrow("task");
+
+  // args.timeoutMs caps the wait step before a longer outer request deadline.
+  const { budget: longBudget } = deadlineBudget(t, 5000);
+  const startedAt = Date.now();
+  await assert.rejects(
+    f.m.execute(
+      { session: "task", action: "wait", args: { url: "*nomatch*", timeoutMs: 250 } },
+      longBudget,
+    ),
+    { code: "wait_timeout" },
+  );
+  assert.ok(Date.now() - startedAt < 1500);
+
+  // args.ms waits for the requested delay and rejects invalid combinations.
+  const delayStart = Date.now();
+  assert.deepEqual(await f.run("task", "wait", { ms: 60 }), { success: true });
+  assert.ok(Date.now() - delayStart >= 50);
+
+  await assert.rejects(f.run("task", "wait", { ms: 60, text: "ready" }), { code: "invalid_args" });
+  await assert.rejects(f.run("task", "wait", { ms: 0 }), { code: "invalid_args" });
+  const { budget: shortBudget } = deadlineBudget(t, 700);
+  await assert.rejects(
+    f.m.execute({ session: "task", action: "wait", args: { ms: 2000 } }, shortBudget),
+    { code: "wait_timeout" },
+  );
+});

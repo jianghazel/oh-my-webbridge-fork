@@ -6,11 +6,13 @@ import {
   batchSteps,
   fail,
   fault,
-  idleWindow,
   nextPoll,
   pause,
   stringArg,
+  validateWaitArgs,
+  waitBudget,
   waitCheck,
+  waitPause,
   type Args,
   type Budget,
   type Command,
@@ -492,22 +494,25 @@ async function act(command: Command, budget: Budget): Promise<object> {
         unsupported("evaluate contextId", "select the frame with the frame action instead");
       return { type: "value", value: await evaluate(tabId, stringArg(args.code, "code")) };
     case "wait": {
-      const quietMs = idleWindow(args.idle);
-      if (quietMs !== undefined && args.state === "hidden")
-        fail("invalid_args", "wait idle does not support state: hidden");
+      const { quietMs, delayMs } = validateWaitArgs(args);
+      const stepBudget = waitBudget(budget, args.timeoutMs);
+      if (delayMs !== undefined) {
+        await waitPause(stepBudget, delayMs);
+        return { success: true };
+      }
       if (quietMs === undefined) {
         for (;;) {
-          const matched = await waitCheck(budget, () => waitCondition(tabId, args));
+          const matched = await waitCheck(stepBudget, () => waitCondition(tabId, args));
           if (matched !== undefined && matched !== (args.state === "hidden"))
             return { success: true };
-          await nextPoll(budget);
+          await nextPoll(stepBudget);
         }
       }
       const netIdle = watchNetworkIdle(tabId);
       const token = snowflake();
       try {
         for (;;) {
-          const settled = await waitCheck(budget, async () => {
+          const settled = await waitCheck(stepBudget, async () => {
             if (args.expression) {
               const ok = await waitCondition(tabId, { expression: args.expression });
               if (!ok) return false;
@@ -521,7 +526,7 @@ async function act(command: Command, budget: Budget): Promise<object> {
             return domOk === true && net.inflight === 0 && Date.now() - net.lastActivity >= quietMs;
           });
           if (settled) return { success: true };
-          await nextPoll(budget);
+          await nextPoll(stepBudget);
         }
       } finally {
         await callPage(tabId, "stop_idle", { handle: token }).catch(() => {});

@@ -75,6 +75,8 @@ export type Args = {
   maxDepth?: number;
   steps?: { action: string; args?: Args }[];
   data?: JsonObject;
+  ms?: number;
+  timeoutMs?: number;
 };
 export type Browser = "chrome" | "firefox";
 // The first frame on /extension. sessions lists the session names the
@@ -146,16 +148,7 @@ export function batchSteps(steps: Args["steps"]): NonNullable<Args["steps"]> {
     try {
       switch (step.action) {
         case "wait":
-          if (idleWindow(args.idle) !== undefined) {
-            if (args.state === "hidden")
-              fail("invalid_args", "wait idle does not support state: hidden");
-          } else if (
-            ![args.selector, args.expression, args.load, args.text, args.url].some(
-              (value) => typeof value === "string" && value.length > 0,
-            )
-          ) {
-            fail("invalid_args", "wait requires selector, expression, load, text, url or idle");
-          }
+          validateWaitArgs(args);
           break;
         case "click":
         case "dblclick":
@@ -249,6 +242,59 @@ export async function waitCheck<T>(budget: Budget, check: () => Promise<T>): Pro
   } finally {
     clearTimeout(timer);
   }
+}
+export function validateWaitArgs(args: Args): {
+  quietMs: number | undefined;
+  delayMs: number | undefined;
+  hasOther: boolean;
+} {
+  if (
+    args.timeoutMs !== undefined &&
+    (typeof args.timeoutMs !== "number" ||
+      !Number.isFinite(args.timeoutMs) ||
+      args.timeoutMs < 1 ||
+      args.timeoutMs > 120000)
+  ) {
+    fail("invalid_args", "wait timeoutMs must be 1–120000");
+  }
+  const quietMs = idleWindow(args.idle);
+  if (quietMs !== undefined && args.state === "hidden") {
+    fail("invalid_args", "wait idle does not support state: hidden");
+  }
+  const delayMs = args.ms;
+  if (
+    delayMs !== undefined &&
+    (typeof delayMs !== "number" || !Number.isFinite(delayMs) || delayMs < 1 || delayMs > 30000)
+  ) {
+    fail("invalid_args", "wait ms must be 1–30000");
+  }
+  const hasOther = [args.selector, args.expression, args.load, args.text, args.url].some(
+    (value) => typeof value === "string" && value.length > 0,
+  );
+  if (delayMs !== undefined && (hasOther || quietMs !== undefined || args.state !== undefined)) {
+    fail("invalid_args", "wait ms cannot be combined with other wait conditions");
+  }
+  if (!hasOther && quietMs === undefined && delayMs === undefined) {
+    fail("invalid_args", "wait requires selector, expression, load, text, url, idle or ms");
+  }
+  return { quietMs, delayMs, hasOther };
+}
+export function waitBudget(budget: Budget, timeoutMs: number | undefined): Budget {
+  if (timeoutMs === undefined) return budget;
+  return {
+    signal: budget.signal,
+    check: budget.check,
+    deadline: Math.min(budget.deadline, Date.now() + timeoutMs),
+  };
+}
+export async function waitPause(budget: Budget, ms: number): Promise<void> {
+  budget.check();
+  const left = budget.deadline - waitReserve - Date.now();
+  if (left < ms) {
+    if (left > 0) await pause(left, budget.signal);
+    waitTimedOut();
+  }
+  await pause(ms, budget.signal);
 }
 // Sleeps until wait checks its condition again.
 export async function nextPoll(budget: Budget): Promise<void> {
