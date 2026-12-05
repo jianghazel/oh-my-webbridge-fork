@@ -279,7 +279,11 @@ func jsonOut(w http.ResponseWriter, code int, v any) {
 		}
 	}()
 	if err := json.NewEncoder(buf).Encode(v); err != nil {
-		http.Error(w, `{"error":{"code":"internal_error","message":"failed to encode JSON response"}}`, http.StatusInternalServerError)
+		const fallback = "{\"error\":{\"code\":\"internal_error\",\"message\":\"failed to encode JSON response\"}}\n"
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Content-Length", strconv.Itoa(len(fallback)))
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = io.WriteString(w, fallback)
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")

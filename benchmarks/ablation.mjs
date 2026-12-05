@@ -128,11 +128,16 @@ async function withHarness(extensionDir, omwBin, runFn) {
   let context;
   let daemon;
   try {
+    let spawnError;
     daemon = spawn(omwBin, ["serve"], {
       env: { ...process.env, OMW_HOME: home, OMW_UPDATE: "off" },
       stdio: ["ignore", "ignore", "pipe"],
     });
+    daemon.on("error", (err) => {
+      spawnError = err;
+    });
     const config = await until(async () => {
+      if (spawnError) throw spawnError;
       try {
         return JSON.parse(await readFile(join(home, "config.json"), "utf8"));
       } catch {
@@ -158,7 +163,7 @@ async function withHarness(extensionDir, omwBin, runFn) {
       try {
         const lines = (await readFile(join(chromeProfileDir, "DevToolsActivePort"), "utf8"))
           .trim()
-          .split("\n");
+          .split(/\r?\n/u);
         return lines[1]?.startsWith("/devtools/browser/") ? lines : false;
       } catch {
         return false;
@@ -224,8 +229,9 @@ async function readPageJsHeapKiB(wsUrl, pageUrlPrefix) {
 }
 
 try {
+  const omwExe = process.platform === "win32" ? "omw.exe" : "omw";
   const defaultExt = resolve("dist/extension");
-  const defaultOmw = resolve("dist/omw");
+  const defaultOmw = resolve("dist", omwExe);
   const evalPerRound = smoke ? 10 : 40;
   const snapPerRound = smoke ? 3 : 8;
   const formPerRound = smoke ? 4 : 15;
@@ -454,7 +460,7 @@ try {
       for (const spec of rotated) {
         const rec = bucket.get(spec.id);
         const extPath = join(buildsDir, spec.id, "extension");
-        const binPath = join(buildsDir, spec.id, "omw");
+        const binPath = join(buildsDir, spec.id, omwExe);
         await withHarness(extPath, binPath, async ({ wsUrl, daemonPid, callOmw }) => {
           let peakPss = 0;
           let peakUss = 0;

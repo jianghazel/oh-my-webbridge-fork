@@ -1512,6 +1512,10 @@ test("visiblePageText strips multi-side inset, zero-scale, SVG defs, ARIA, and s
         children: [makeText("CANARY_ZERO_SCALE")],
       }),
       makeEl("SPAN", {
+        style: { scale: "0.0 1", display: "inline-block" },
+        children: [makeText("CANARY_DECIMAL_ZERO_SCALE")],
+      }),
+      makeEl("SPAN", {
         style: { transform: "matrix(0, 0, 0, 1, 0, 0)", display: "inline-block" },
         children: [makeText("CANARY_ZERO_MATRIX")],
       }),
@@ -1566,6 +1570,7 @@ test("visiblePageText strips multi-side inset, zero-scale, SVG defs, ARIA, and s
     "CANARY_ZERO_FONT",
     "CANARY_BOTTOM_INSET",
     "CANARY_ZERO_SCALE",
+    "CANARY_DECIMAL_ZERO_SCALE",
     "CANARY_ZERO_MATRIX",
     "CANARY_SVG_DEFS",
     "CANARY_1PX_OVERFLOW",
@@ -1574,6 +1579,15 @@ test("visiblePageText strips multi-side inset, zero-scale, SVG defs, ARIA, and s
   ]) {
     assert.equal(extracted.includes(canary), false, `leaked ${canary}`);
   }
+
+  // Serialized Chrome execution path must stay self-contained with no outer closure bindings.
+  const { runInNewContext } = await import("node:vm");
+  const serialized = runInNewContext(`(${visiblePageText.toString()})`, {
+    document: globalThis.document,
+    window: globalThis.window,
+    getComputedStyle: globalThis.getComputedStyle,
+  });
+  assert.equal(serialized(body), extracted);
 });
 
 test("upload fails with file_access_required until file URL access is on", async (t) => {
@@ -2703,4 +2717,17 @@ test("CSS fill and click resolve objectId directly and re-locate SPA re-mounts o
   });
   await f.run("task", "click", { selector: ref });
   assert.equal(refResolves, 1, "@e action resolves backendNodeId once instead of twice");
+
+  // Disconnected @e ref releases the resolved remote object exactly once.
+  let detachedReleases = 0;
+  reply({
+    "DOM.resolveNode": () => ({ object: { type: "object", objectId: "ref-obj-gone" } }),
+    "Runtime.callFunctionOn": () => ({ result: { type: "boolean", value: false } }),
+    "Runtime.releaseObject": ({ objectId }) => {
+      if (objectId === "ref-obj-gone") detachedReleases++;
+      return {};
+    },
+  });
+  await assert.rejects(f.run("task", "click", { selector: ref }), { code: "stale_ref" });
+  assert.equal(detachedReleases, 1, "detached @e ref releases its remote object once");
 });

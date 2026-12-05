@@ -514,10 +514,7 @@ export async function object(tabId: number, selector: string): Promise<string> {
           returnByValue: true,
         },
       );
-      if (!result.value) {
-        await release(tabId, objectId);
-        nodeGone(selector);
-      }
+      if (!result.value) nodeGone(selector);
       return objectId;
     } catch (error) {
       await release(tabId, objectId);

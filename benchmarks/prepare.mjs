@@ -118,6 +118,7 @@ if (ready("open-browser-use")) {
   await rm(join(root, "obu"), { recursive: true, force: true });
   await mkdir(join(root, "obu"), { recursive: true });
   await exec("tar", [
+    ...(process.platform === "win32" ? ["--force-local"] : []),
     "--no-same-owner",
     "-m",
     "-xzf",
@@ -140,6 +141,7 @@ if (ready("opencode-browse")) {
   await rm(browseExt, { recursive: true, force: true });
   await mkdir(browseRoot, { recursive: true });
   await exec("tar", [
+    ...(process.platform === "win32" ? ["--force-local"] : []),
     "--no-same-owner",
     "-m",
     "-xzf",
