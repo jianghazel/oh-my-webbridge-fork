@@ -1409,6 +1409,157 @@ test("bounded reads preserve surrogate pairs across the default response limit",
     assert.throws(() => readRange(args), { code: "invalid_args" });
 });
 
+test("visiblePageText strips multi-side inset, zero-scale, SVG defs, ARIA, and scroll-adjusted offscreen traps without layout reads on static blocks", async (t) => {
+  const { build } = await import("esbuild");
+  const built = await build({
+    entryPoints: ["extension/src/page-read.ts"],
+    bundle: true,
+    write: false,
+    format: "esm",
+  });
+  const { visiblePageText } = await import(
+    `data:text/javascript;base64,${Buffer.from(built.outputFiles[0].text).toString("base64")}`
+  );
+  let rectReads = 0;
+  const makeText = (value) => ({ nodeType: 3, nodeValue: value });
+  const makeEl = (
+    tag,
+    {
+      attrs = {},
+      style = {},
+      rect = { left: 10, top: 10, right: 210, bottom: 40, width: 200, height: 30 },
+      children = [],
+      shadowChildren = null,
+    } = {},
+  ) => ({
+    nodeType: 1,
+    tagName: tag,
+    hasAttribute: (k) => Object.hasOwn(attrs, k),
+    getAttribute: (k) => (Object.hasOwn(attrs, k) ? String(attrs[k]) : null),
+    getBoundingClientRect: () => {
+      rectReads++;
+      return rect;
+    },
+    childNodes: children,
+    children: children.filter((c) => c.nodeType === 1),
+    shadowRoot: shadowChildren ? { childNodes: shadowChildren } : null,
+    __style: {
+      display: "block",
+      visibility: "visible",
+      opacity: "1",
+      fontSize: "16px",
+      clipPath: "none",
+      clip: "auto",
+      overflowX: "visible",
+      overflowY: "visible",
+      position: "static",
+      contentVisibility: "visible",
+      transform: "none",
+      scale: "none",
+      ...style,
+    },
+  });
+
+  const prevGetComputedStyle = globalThis.getComputedStyle;
+  const prevDoc = globalThis.document;
+  const prevWin = globalThis.window;
+  globalThis.document = {};
+  globalThis.window = { scrollX: 0, scrollY: 1000 };
+  globalThis.getComputedStyle = (el) => el.__style;
+  t.after(() => {
+    globalThis.getComputedStyle = prevGetComputedStyle;
+    globalThis.document = prevDoc;
+    globalThis.window = prevWin;
+  });
+
+  const staticParagraphs = Array.from({ length: 50 }, (_, i) =>
+    makeEl("P", { children: [makeText(`Paragraph ${i}`)] }),
+  );
+  const body = makeEl("BODY", {
+    children: [
+      ...staticParagraphs,
+      makeEl("HEADER", {
+        style: { position: "absolute" },
+        rect: { left: 0, top: -1000, right: 800, bottom: -940, width: 800, height: 60 },
+        children: [makeText("Scrolled Top Header")],
+      }),
+      makeEl("SPAN", {
+        style: { transform: "matrix(0, 1, -1, 0, 0, 0)", display: "inline-block" },
+        children: [makeText("Rotated Badge")],
+      }),
+      makeEl("DIV", { style: { display: "none" }, children: [makeText("CANARY_NONE")] }),
+      makeEl("DIV", {
+        style: { visibility: "hidden" },
+        children: [
+          makeText("CANARY_HIDDEN"),
+          makeEl("SPAN", {
+            style: { visibility: "visible", display: "inline" },
+            children: [makeText("Visible Child")],
+          }),
+        ],
+      }),
+      makeEl("DIV", { attrs: { "aria-hidden": "true" }, children: [makeText("CANARY_ARIA")] }),
+      makeEl("DIV", { style: { opacity: "0" }, children: [makeText("CANARY_OPACITY")] }),
+      makeEl("DIV", { style: { fontSize: "0px" }, children: [makeText("CANARY_ZERO_FONT")] }),
+      makeEl("SPAN", {
+        style: { clipPath: "inset(0px 0px 100% 0px)", display: "inline-block" },
+        children: [makeText("CANARY_BOTTOM_INSET")],
+      }),
+      makeEl("SPAN", {
+        style: { scale: "0", display: "inline-block" },
+        children: [makeText("CANARY_ZERO_SCALE")],
+      }),
+      makeEl("SPAN", {
+        style: { transform: "matrix(0, 0, 0, 1, 0, 0)", display: "inline-block" },
+        children: [makeText("CANARY_ZERO_MATRIX")],
+      }),
+      makeEl("svg", {
+        children: [
+          makeEl("defs", { children: [makeText("CANARY_SVG_DEFS")] }),
+          makeEl("text", { children: [makeText("Chart Axis")] }),
+        ],
+      }),
+      makeEl("SPAN", {
+        style: { overflowX: "hidden", overflowY: "hidden" },
+        rect: { left: 0, top: 0, right: 1, bottom: 1, width: 1, height: 1 },
+        children: [makeText("CANARY_1PX_OVERFLOW")],
+      }),
+      makeEl("DIV", {
+        style: { position: "absolute" },
+        rect: { left: -9999, top: -1200, right: -9899, bottom: -1180, width: 100, height: 20 },
+        children: [makeText("CANARY_OFFSCREEN")],
+      }),
+      makeEl("DIV", {
+        shadowChildren: [makeEl("P", { children: [makeText("Shadow Invoice 42")] })],
+      }),
+    ],
+  });
+
+  const extracted = visiblePageText(body);
+  assert.equal(rectReads, 4, "only clipped or positioned elements query getBoundingClientRect()");
+  assert.match(extracted, /Paragraph 49/u);
+  assert.match(extracted, /Scrolled Top Header/u);
+  assert.match(extracted, /Rotated Badge/u);
+  assert.match(extracted, /Visible Child/u);
+  assert.match(extracted, /Chart Axis/u);
+  assert.match(extracted, /Shadow Invoice 42/u);
+  for (const canary of [
+    "CANARY_NONE",
+    "CANARY_HIDDEN",
+    "CANARY_ARIA",
+    "CANARY_OPACITY",
+    "CANARY_ZERO_FONT",
+    "CANARY_BOTTOM_INSET",
+    "CANARY_ZERO_SCALE",
+    "CANARY_ZERO_MATRIX",
+    "CANARY_SVG_DEFS",
+    "CANARY_1PX_OVERFLOW",
+    "CANARY_OFFSCREEN",
+  ]) {
+    assert.equal(extracted.includes(canary), false, `leaked ${canary}`);
+  }
+});
+
 test("upload fails with file_access_required until file URL access is on", async (t) => {
   const f = await borrowFixture(t);
   await f.borrow("task");
@@ -2347,119 +2498,55 @@ test("Chrome batch wait idle follows tab switches inside the batch", async (t) =
   assert.ok(Date.now() - startedAt >= 100);
 });
 
-test("visiblePageText strips hidden CSS and ARIA traps without querying geometry on static blocks", async (t) => {
-  const { build } = await import("esbuild");
-  const built = await build({
-    entryPoints: ["extension/src/page-read.ts"],
-    bundle: true,
-    write: false,
-    format: "esm",
-  });
-  const { visiblePageText } = await import(
-    `data:text/javascript;base64,${Buffer.from(built.outputFiles[0].text).toString("base64")}`
-  );
-  let rectReads = 0;
-  const makeText = (value) => ({ nodeType: 3, nodeValue: value });
-  const makeEl = (
-    tag,
-    {
-      attrs = {},
-      style = {},
-      rect = { left: 10, top: 10, right: 210, bottom: 40, width: 200, height: 30 },
-      children = [],
-      shadowChildren = null,
-    } = {},
-  ) => ({
-    nodeType: 1,
-    tagName: tag.toUpperCase(),
-    hasAttribute: (k) => Object.hasOwn(attrs, k),
-    getAttribute: (k) => (Object.hasOwn(attrs, k) ? String(attrs[k]) : null),
-    getBoundingClientRect: () => {
-      rectReads++;
-      return rect;
+test("Chrome point retries transient covered elements within a short window", async (t) => {
+  const f = await borrowFixture(t);
+  await f.borrow("task");
+  const snap = await f.run("task", "snapshot", {});
+  const ref = snap.tree.match(/@e[a-z0-9]+\.\d+/u)[0];
+  let checks = 0;
+  reply({
+    "Runtime.callFunctionOn": ({ functionDeclaration }) => {
+      if (functionDeclaration.includes("isConnected"))
+        return { result: { type: "boolean", value: true } };
+      checks++;
+      return {
+        result:
+          checks === 1 ? { type: "string", value: "covered" } : { type: "boolean", value: true },
+      };
     },
-    childNodes: children,
-    children: children.filter((c) => c.nodeType === 1),
-    shadowRoot: shadowChildren ? { childNodes: shadowChildren } : null,
-    __style: {
-      display: "block",
-      visibility: "visible",
-      opacity: "1",
-      fontSize: "16px",
-      clipPath: "none",
-      clip: "auto",
-      overflowX: "visible",
-      overflowY: "visible",
-      position: "static",
-      contentVisibility: "visible",
-      ...style,
-    },
+    "DOM.getContentQuads": () => ({ quads: [[10, 10, 30, 10, 30, 30, 10, 30]] }),
   });
+  await f.run("task", "click", { selector: ref });
+  assert.equal(checks, 2);
+  assert.ok(f.calls.some((c) => c.method === "Input.dispatchMouseEvent"));
+});
 
-  const prevGetComputedStyle = globalThis.getComputedStyle;
-  const prevDoc = globalThis.document;
-  globalThis.document = {};
-  globalThis.getComputedStyle = (el) => el.__style;
-  t.after(() => {
-    globalThis.getComputedStyle = prevGetComputedStyle;
-    globalThis.document = prevDoc;
-  });
+test("Chrome wait respects args.timeoutMs and supports args.ms", async (t) => {
+  const f = await borrowFixture(t);
+  await f.borrow("task");
 
-  const staticParagraphs = Array.from({ length: 50 }, (_, i) =>
-    makeEl("p", { children: [makeText(`Paragraph ${i}`)] }),
+  // args.timeoutMs caps the wait step before a longer outer request deadline.
+  const { budget: longBudget } = deadlineBudget(t, 5000);
+  const startedAt = Date.now();
+  await assert.rejects(
+    f.m.execute(
+      { session: "task", action: "wait", args: { url: "*nomatch*", timeoutMs: 250 } },
+      longBudget,
+    ),
+    { code: "wait_timeout" },
   );
-  const body = makeEl("body", {
-    children: [
-      ...staticParagraphs,
-      makeEl("div", { style: { display: "none" }, children: [makeText("CANARY_NONE")] }),
-      makeEl("div", {
-        style: { visibility: "hidden" },
-        children: [
-          makeText("CANARY_HIDDEN"),
-          makeEl("span", {
-            style: { visibility: "visible", display: "inline" },
-            children: [makeText("Visible Child")],
-          }),
-        ],
-      }),
-      makeEl("div", { attrs: { "aria-hidden": "true" }, children: [makeText("CANARY_ARIA")] }),
-      makeEl("div", { style: { opacity: "0" }, children: [makeText("CANARY_OPACITY")] }),
-      makeEl("div", { style: { fontSize: "0px" }, children: [makeText("CANARY_ZERO_FONT")] }),
-      makeEl("span", {
-        style: { clipPath: "inset(50%)", display: "inline-block" },
-        children: [makeText("CANARY_CLIP_PATH")],
-      }),
-      makeEl("span", {
-        style: { overflowX: "hidden", overflowY: "hidden" },
-        rect: { left: 0, top: 0, right: 1, bottom: 1, width: 1, height: 1 },
-        children: [makeText("CANARY_1PX_OVERFLOW")],
-      }),
-      makeEl("div", {
-        style: { position: "absolute" },
-        rect: { left: -99999, top: 0, right: -99899, bottom: 20, width: 100, height: 20 },
-        children: [makeText("CANARY_OFFSCREEN")],
-      }),
-      makeEl("div", {
-        shadowChildren: [makeEl("p", { children: [makeText("Shadow Invoice 42")] })],
-      }),
-    ],
-  });
+  assert.ok(Date.now() - startedAt < 1500);
 
-  const extracted = visiblePageText(body);
-  assert.equal(rectReads, 3, "only clipped/positioned traps trigger getBoundingClientRect()");
-  assert.match(extracted, /Paragraph 49/u);
-  assert.match(extracted, /Visible Child/u);
-  assert.match(extracted, /Shadow Invoice 42/u);
-  for (const canary of [
-    "CANARY_NONE",
-    "CANARY_HIDDEN",
-    "CANARY_ARIA",
-    "CANARY_OPACITY",
-    "CANARY_ZERO_FONT",
-    "CANARY_CLIP_PATH",
-    "CANARY_1PX_OVERFLOW",
-    "CANARY_OFFSCREEN",
-  ]) {
-    assert.equal(extracted.includes(canary), false, `leaked ${canary}`);
-  }
+  // args.ms waits for the requested delay and rejects invalid combinations.
+  const delayStart = Date.now();
+  assert.deepEqual(await f.run("task", "wait", { ms: 60 }), { success: true });
+  assert.ok(Date.now() - delayStart >= 50);
+
+  await assert.rejects(f.run("task", "wait", { ms: 60, text: "ready" }), { code: "invalid_args" });
+  await assert.rejects(f.run("task", "wait", { ms: 0 }), { code: "invalid_args" });
+  const { budget: shortBudget } = deadlineBudget(t, 700);
+  await assert.rejects(
+    f.m.execute({ session: "task", action: "wait", args: { ms: 2000 } }, shortBudget),
+    { code: "wait_timeout" },
+  );
 });

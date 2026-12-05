@@ -1202,3 +1202,28 @@ test("Firefox batch wait idle follows tab switches inside the batch", async (t) 
   assert.equal(out.results.length, 3);
   assert.ok(Date.now() - startedAt >= 100);
 });
+
+test("Firefox wait respects args.timeoutMs and supports args.ms", async (t) => {
+  const f = await fixture(t, {
+    ...owned,
+    page: async () => ({ ok: true, value: { matched: false } }),
+  });
+
+  const startedAt = Date.now();
+  await assert.rejects(
+    f.run("wait", { url: "*nomatch*", timeoutMs: 250 }, undefined, Date.now() + 5000),
+    {
+      code: "wait_timeout",
+    },
+  );
+  assert.ok(Date.now() - startedAt < 1500);
+
+  const delayStart = Date.now();
+  assert.deepEqual(await f.run("wait", { ms: 60 }), { success: true });
+  assert.ok(Date.now() - delayStart >= 50);
+
+  await assert.rejects(f.run("wait", { ms: 60, text: "ready" }), { code: "invalid_args" });
+  await assert.rejects(f.run("wait", { ms: 2000 }, undefined, Date.now() + 700), {
+    code: "wait_timeout",
+  });
+});
