@@ -3,7 +3,7 @@ import { fail, type Args } from "./protocol.js";
 export function readRange(args: Args): [number, number] {
   const { offset = 0, pageSize = 192_000 } = args;
   if (!Number.isSafeInteger(offset) || offset < 0)
-    fail("invalid_args", "offset must be a non-negative safe integer");
+    fail("invalid_args", "offset must be a non-negative integer");
   if (!Number.isSafeInteger(pageSize) || pageSize < 2 || pageSize > 192_000)
     fail("invalid_args", "pageSize must be an integer from 2 to 192000");
   return [offset, pageSize];
@@ -11,9 +11,9 @@ export function readRange(args: Args): [number, number] {
 
 // Serialized into Chrome's execution context and called directly in Firefox's
 // isolated page world. Walks rendered DOM and open shadow roots while skipping
-// aria-hidden, zero-opacity, zero-font, clipped, and off-screen trap subtrees.
-// Only queries getBoundingClientRect() when CSS clipping or absolute/fixed
-// positioning is active, avoiding layout reads on ordinary static text blocks.
+// aria-hidden, zero-opacity, zero-font, zero-scale, clipped, and off-screen
+// trap subtrees. Queries getBoundingClientRect() only when CSS clipping or
+// absolute/fixed positioning is active.
 export function visiblePageText(root: HTMLElement | null): string {
   if (!root) return "";
   if (typeof getComputedStyle !== "function" || typeof document === "undefined") {
@@ -21,49 +21,104 @@ export function visiblePageText(root: HTMLElement | null): string {
   }
   const skippedTags = new Set([
     "BASE",
+    "CLIPPATH",
     "DATALIST",
+    "DEFS",
     "HEAD",
+    "LINEARGRADIENT",
     "LINK",
+    "MASK",
     "META",
     "NOSCRIPT",
     "PARAM",
+    "RADIALGRADIENT",
     "SCRIPT",
     "SOURCE",
+    "STOP",
     "STYLE",
+    "SYMBOL",
     "TEMPLATE",
     "TITLE",
     "TRACK",
   ]);
+  const isZeroScaleTransform = (style: CSSStyleDeclaration): boolean => {
+    const scaleProp = style.scale || "none";
+    if (scaleProp !== "none" && /(?:^|\s)0(?:%|px)?(?:\s|$)/u.test(scaleProp)) return true;
+    const transform = style.transform || "none";
+    if (transform === "none") return false;
+    const m2d = /^matrix\(\s*([^)]+)\)/iu.exec(transform);
+    if (m2d) {
+      const nums = (m2d[1] ?? "").split(",").map((v) => Number.parseFloat(v.trim()));
+      if (nums.length >= 4 && nums.every((n) => Number.isFinite(n))) {
+        const det = nums[0]! * nums[3]! - nums[1]! * nums[2]!;
+        return Math.abs(det) < 1e-9;
+      }
+    }
+    const m3d = /^matrix3d\(\s*([^)]+)\)/iu.exec(transform);
+    if (m3d) {
+      const nums = (m3d[1] ?? "").split(",").map((v) => Number.parseFloat(v.trim()));
+      if (nums.length === 16 && nums.every((n) => Number.isFinite(n))) {
+        const xLen = Math.hypot(nums[0]!, nums[1]!, nums[2]!);
+        const yLen = Math.hypot(nums[4]!, nums[5]!, nums[6]!);
+        return xLen < 1e-9 || yLen < 1e-9;
+      }
+    }
+    return false;
+  };
+  const insetSidePx = (token: string, basis: number): number | null => {
+    const m = /^(-?\d+(?:\.\d+)?)(%|px)?$/iu.exec(token);
+    if (!m) return null;
+    const n = Number.parseFloat(m[1] ?? "0");
+    if (n === 0 && !m[2]) return 0;
+    if (m[2]?.toLowerCase() === "%") return (n / 100) * basis;
+    if (m[2]?.toLowerCase() === "px") return n;
+    return null;
+  };
+  const isInsetCollapsed = (clipPath: string, rect: DOMRect): boolean => {
+    const match = /^inset\(\s*([^)]+)\)/iu.exec(clipPath);
+    if (!match) return false;
+    const rawBox = (match[1] ?? "").split(/\bround\b/iu)[0]?.trim() ?? "";
+    const parts = rawBox.split(/\s+/u).filter(Boolean);
+    if (parts.length < 1 || parts.length > 4) return false;
+    const t = parts[0]!;
+    const r = parts[1] ?? t;
+    const b = parts[2] ?? t;
+    const l = parts[3] ?? r;
+    const topPx = insetSidePx(t, rect.height);
+    const rightPx = insetSidePx(r, rect.width);
+    const bottomPx = insetSidePx(b, rect.height);
+    const leftPx = insetSidePx(l, rect.width);
+    if (topPx !== null && bottomPx !== null && topPx + bottomPx >= Math.max(0, rect.height - 1))
+      return true;
+    if (leftPx !== null && rightPx !== null && leftPx + rightPx >= Math.max(0, rect.width - 1))
+      return true;
+    return false;
+  };
   const isClippedOut = (
     style: CSSStyleDeclaration,
     clipsOverflow: boolean,
-    positioned: boolean,
+    position: string,
     rect: DOMRect,
   ): boolean => {
     const clipPath = style.clipPath || "";
-    const insetMatch = /^inset\(\s*(\d+(?:\.\d+)?)(%|px)/iu.exec(clipPath);
-    if (insetMatch) {
-      const amount = Number.parseFloat(insetMatch[1] ?? "0");
-      if (insetMatch[2] === "%" && amount >= 50) return true;
-      if (insetMatch[2] === "px" && (amount * 2 >= rect.width || amount * 2 >= rect.height))
+    if (clipPath && clipPath !== "none") {
+      if (isInsetCollapsed(clipPath, rect)) return true;
+      if (
+        /^(?:circle\(\s*0|ellipse\(\s*0|polygon\(\s*0(?:px|%)?\s+0(?:px|%)?(?:\s*,\s*0(?:px|%)?\s+0(?:px|%)?)+)/iu.test(
+          clipPath,
+        )
+      )
         return true;
     }
-    if (
-      /^(?:circle\(\s*0|ellipse\(\s*0|polygon\(\s*0(?:px|%)?\s+0(?:px|%)?(?:\s*,\s*0(?:px|%)?\s+0(?:px|%)?)+)/iu.test(
-        clipPath,
-      )
-    )
-      return true;
     const legacyClip = style.clip || "";
     if (/^rect\(\s*0(?:px)?[\s,]+0(?:px)?[\s,]+0(?:px)?[\s,]+0(?:px)?\s*\)/iu.test(legacyClip))
       return true;
     if (clipsOverflow && (rect.width <= 1 || rect.height <= 1)) return true;
-    if (
-      positioned &&
-      (rect.right <= 0 || rect.bottom <= 0) &&
-      (rect.left <= -500 || rect.top <= -500)
-    ) {
-      return true;
+    if (position === "fixed" && (rect.right <= 0 || rect.bottom <= 0)) return true;
+    if (position === "absolute") {
+      const sx = typeof window !== "undefined" ? window.scrollX || 0 : 0;
+      const sy = typeof window !== "undefined" ? window.scrollY || 0 : 0;
+      if (rect.right + sx <= 0 || rect.bottom + sy <= 0) return true;
     }
     return false;
   };
@@ -94,19 +149,21 @@ export function visiblePageText(root: HTMLElement | null): string {
     const style = getComputedStyle(el);
     if (style.display === "none" || style.contentVisibility === "hidden") return;
     if (Number.parseFloat(style.opacity || "1") === 0) return;
+    if (isZeroScaleTransform(style)) return;
 
     const clipsOverflow =
       style.overflowX === "hidden" ||
       style.overflowX === "clip" ||
       style.overflowY === "hidden" ||
       style.overflowY === "clip";
-    const positioned = style.position === "absolute" || style.position === "fixed";
+    const position = style.position || "static";
+    const positioned = position === "absolute" || position === "fixed";
     const hasClipRule =
       (Boolean(style.clipPath) && style.clipPath !== "none") ||
       (Boolean(style.clip) && style.clip !== "auto");
     if (
       (clipsOverflow || positioned || hasClipRule) &&
-      isClippedOut(style, clipsOverflow, positioned, el.getBoundingClientRect())
+      isClippedOut(style, clipsOverflow, position, el.getBoundingClientRect())
     ) {
       return;
     }
@@ -115,10 +172,10 @@ export function visiblePageText(root: HTMLElement | null): string {
     const fontPx = Number.parseFloat(style.fontSize || "16");
     const fontVisible = !Number.isFinite(fontPx) || fontPx > 0;
     const isBlock = !style.display.startsWith("inline") && style.display !== "contents";
-    if (isBlock) chunks.push("\n");
+    if (isBlock && shown && fontVisible) chunks.push("\n");
 
     if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") {
-      if (isBlock) chunks.push("\n");
+      if (isBlock && shown && fontVisible) chunks.push("\n");
       return;
     }
 
@@ -135,7 +192,7 @@ export function visiblePageText(root: HTMLElement | null): string {
       children = el.childNodes;
     }
     for (const child of children) walk(child, shown, fontVisible);
-    if (isBlock) chunks.push("\n");
+    if (isBlock && shown && fontVisible) chunks.push("\n");
   };
   walk(root, true, true);
   return chunks
@@ -154,8 +211,12 @@ export function readChunk(text: string, offset: number, size: number) {
       ? index - 1
       : index;
   };
-  const start = boundary(offset);
-  const end = boundary(Math.min(text.length, start + size));
-  const complete = end === text.length;
-  return { text: text.slice(start, end), complete, nextOffset: complete ? null : end };
+  const start = offset < text.length ? boundary(offset) : text.length;
+  const limit = start + size;
+  const end = limit < text.length ? boundary(limit) : text.length;
+  return {
+    text: text.slice(start, end),
+    complete: end >= text.length,
+    nextOffset: end < text.length ? end : null,
+  };
 }

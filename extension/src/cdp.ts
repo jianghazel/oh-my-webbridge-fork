@@ -501,19 +501,38 @@ export async function object(tabId: number, selector: string): Promise<string> {
   if (!object.objectId) nodeGone(selector);
   return object.objectId;
 }
+export type NodeContext = {
+  objectId: string;
+  send: <R extends object>(method: string, params?: JsonObject) => Promise<R>;
+  callFunction: <R>(functionDeclaration: string, args?: (string | boolean)[]) => Promise<R>;
+};
 export async function withObject<T>(
   tabId: number,
   selector: string,
-  fn: (
-    objectId: string,
-    call: <R extends object>(method: string, params?: JsonObject) => Promise<R>,
-  ) => Promise<T>,
+  fn: (node: NodeContext) => Promise<T>,
 ): Promise<T> {
   const objectId = await object(tabId, selector);
   try {
-    return await fn(objectId, (method, params = {}) =>
-      elementSend(tabId, selector, method, { objectId, ...params }),
-    );
+    const sendMethod = <R extends object>(method: string, params: JsonObject = {}): Promise<R> =>
+      elementSend(tabId, selector, method, { objectId, ...params });
+    const callFunction = async <R>(
+      functionDeclaration: string,
+      args: (string | boolean)[] = [],
+    ): Promise<R> => {
+      const result = await sendMethod<{ result: Remote; exceptionDetails?: ExceptionDetails }>(
+        "Runtime.callFunctionOn",
+        {
+          functionDeclaration,
+          arguments: args.map((value) => ({ value })),
+          returnByValue: true,
+          awaitPromise: true,
+          userGesture: true,
+        },
+      );
+      if (result.exceptionDetails) fail("element_action_failed", thrown(result.exceptionDetails));
+      return result.result.value as R;
+    };
+    return await fn({ objectId, send: sendMethod, callFunction });
   } finally {
     await release(tabId, objectId);
   }
@@ -524,18 +543,7 @@ export async function onNode<T>(
   functionDeclaration: string,
   args: (string | boolean)[] = [],
 ): Promise<T> {
-  return withObject(tabId, selector, async (_objectId, call) => {
-    const result = await call<{ result: Remote; exceptionDetails?: ExceptionDetails }>(
-      "Runtime.callFunctionOn",
-      {
-        functionDeclaration,
-        arguments: args.map((value) => ({ value })),
-        returnByValue: true,
-        awaitPromise: true,
-        userGesture: true,
-      },
-    );
-    if (result.exceptionDetails) fail("element_action_failed", thrown(result.exceptionDetails));
-    return result.result.value as T;
-  });
+  return withObject(tabId, selector, ({ callFunction }) =>
+    callFunction<T>(functionDeclaration, args),
+  );
 }

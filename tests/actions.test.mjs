@@ -1409,6 +1409,157 @@ test("bounded reads preserve surrogate pairs across the default response limit",
     assert.throws(() => readRange(args), { code: "invalid_args" });
 });
 
+test("visiblePageText strips multi-side inset, zero-scale, SVG defs, ARIA, and scroll-adjusted offscreen traps without layout reads on static blocks", async (t) => {
+  const { build } = await import("esbuild");
+  const built = await build({
+    entryPoints: ["extension/src/page-read.ts"],
+    bundle: true,
+    write: false,
+    format: "esm",
+  });
+  const { visiblePageText } = await import(
+    `data:text/javascript;base64,${Buffer.from(built.outputFiles[0].text).toString("base64")}`
+  );
+  let rectReads = 0;
+  const makeText = (value) => ({ nodeType: 3, nodeValue: value });
+  const makeEl = (
+    tag,
+    {
+      attrs = {},
+      style = {},
+      rect = { left: 10, top: 10, right: 210, bottom: 40, width: 200, height: 30 },
+      children = [],
+      shadowChildren = null,
+    } = {},
+  ) => ({
+    nodeType: 1,
+    tagName: tag,
+    hasAttribute: (k) => Object.hasOwn(attrs, k),
+    getAttribute: (k) => (Object.hasOwn(attrs, k) ? String(attrs[k]) : null),
+    getBoundingClientRect: () => {
+      rectReads++;
+      return rect;
+    },
+    childNodes: children,
+    children: children.filter((c) => c.nodeType === 1),
+    shadowRoot: shadowChildren ? { childNodes: shadowChildren } : null,
+    __style: {
+      display: "block",
+      visibility: "visible",
+      opacity: "1",
+      fontSize: "16px",
+      clipPath: "none",
+      clip: "auto",
+      overflowX: "visible",
+      overflowY: "visible",
+      position: "static",
+      contentVisibility: "visible",
+      transform: "none",
+      scale: "none",
+      ...style,
+    },
+  });
+
+  const prevGetComputedStyle = globalThis.getComputedStyle;
+  const prevDoc = globalThis.document;
+  const prevWin = globalThis.window;
+  globalThis.document = {};
+  globalThis.window = { scrollX: 0, scrollY: 1000 };
+  globalThis.getComputedStyle = (el) => el.__style;
+  t.after(() => {
+    globalThis.getComputedStyle = prevGetComputedStyle;
+    globalThis.document = prevDoc;
+    globalThis.window = prevWin;
+  });
+
+  const staticParagraphs = Array.from({ length: 50 }, (_, i) =>
+    makeEl("P", { children: [makeText(`Paragraph ${i}`)] }),
+  );
+  const body = makeEl("BODY", {
+    children: [
+      ...staticParagraphs,
+      makeEl("HEADER", {
+        style: { position: "absolute" },
+        rect: { left: 0, top: -1000, right: 800, bottom: -940, width: 800, height: 60 },
+        children: [makeText("Scrolled Top Header")],
+      }),
+      makeEl("SPAN", {
+        style: { transform: "matrix(0, 1, -1, 0, 0, 0)", display: "inline-block" },
+        children: [makeText("Rotated Badge")],
+      }),
+      makeEl("DIV", { style: { display: "none" }, children: [makeText("CANARY_NONE")] }),
+      makeEl("DIV", {
+        style: { visibility: "hidden" },
+        children: [
+          makeText("CANARY_HIDDEN"),
+          makeEl("SPAN", {
+            style: { visibility: "visible", display: "inline" },
+            children: [makeText("Visible Child")],
+          }),
+        ],
+      }),
+      makeEl("DIV", { attrs: { "aria-hidden": "true" }, children: [makeText("CANARY_ARIA")] }),
+      makeEl("DIV", { style: { opacity: "0" }, children: [makeText("CANARY_OPACITY")] }),
+      makeEl("DIV", { style: { fontSize: "0px" }, children: [makeText("CANARY_ZERO_FONT")] }),
+      makeEl("SPAN", {
+        style: { clipPath: "inset(0px 0px 100% 0px)", display: "inline-block" },
+        children: [makeText("CANARY_BOTTOM_INSET")],
+      }),
+      makeEl("SPAN", {
+        style: { scale: "0", display: "inline-block" },
+        children: [makeText("CANARY_ZERO_SCALE")],
+      }),
+      makeEl("SPAN", {
+        style: { transform: "matrix(0, 0, 0, 1, 0, 0)", display: "inline-block" },
+        children: [makeText("CANARY_ZERO_MATRIX")],
+      }),
+      makeEl("svg", {
+        children: [
+          makeEl("defs", { children: [makeText("CANARY_SVG_DEFS")] }),
+          makeEl("text", { children: [makeText("Chart Axis")] }),
+        ],
+      }),
+      makeEl("SPAN", {
+        style: { overflowX: "hidden", overflowY: "hidden" },
+        rect: { left: 0, top: 0, right: 1, bottom: 1, width: 1, height: 1 },
+        children: [makeText("CANARY_1PX_OVERFLOW")],
+      }),
+      makeEl("DIV", {
+        style: { position: "absolute" },
+        rect: { left: -9999, top: -1200, right: -9899, bottom: -1180, width: 100, height: 20 },
+        children: [makeText("CANARY_OFFSCREEN")],
+      }),
+      makeEl("DIV", {
+        shadowChildren: [makeEl("P", { children: [makeText("Shadow Invoice 42")] })],
+      }),
+    ],
+  });
+
+  const extracted = visiblePageText(body);
+  assert.equal(rectReads, 4, "only clipped or positioned elements query getBoundingClientRect()");
+  assert.match(extracted, /Paragraph 49/u);
+  assert.match(extracted, /Scrolled Top Header/u);
+  assert.match(extracted, /Rotated Badge/u);
+  assert.match(extracted, /Visible Child/u);
+  assert.match(extracted, /Chart Axis/u);
+  assert.match(extracted, /Shadow Invoice 42/u);
+  for (const canary of [
+    "CANARY_NONE",
+    "CANARY_HIDDEN",
+    "CANARY_ARIA",
+    "CANARY_OPACITY",
+    "CANARY_ZERO_FONT",
+    "CANARY_BOTTOM_INSET",
+    "CANARY_ZERO_SCALE",
+    "CANARY_ZERO_MATRIX",
+    "CANARY_SVG_DEFS",
+    "CANARY_1PX_OVERFLOW",
+    "CANARY_OFFSCREEN",
+  ]) {
+    assert.equal(extracted.includes(canary), false, `leaked ${canary}`);
+  }
+});
+
 test("upload fails with file_access_required until file URL access is on", async (t) => {
   const f = await borrowFixture(t);
   await f.borrow("task");
@@ -2215,6 +2366,75 @@ test("Chrome snapshot drops InlineTextBox, supports compact mode, expands intera
   assert.match(interactive.tree, /option "80 MHz" \[selected=true\]/);
 });
 
+test("compact snapshot folds single-StaticText leaf containers, inherits child backendDOMNodeId fallback, enforces maxLines/maxChars, and reuses tab metadata", async (t) => {
+  const f = await borrowFixture(t);
+  await f.borrow("task");
+  let tabGets = 0;
+  const origGet = globalThis.chrome.tabs.get;
+  globalThis.chrome.tabs.get = async (id) => {
+    tabGets++;
+    return origGet(id);
+  };
+  t.after(() => {
+    if (globalThis.chrome?.tabs) globalThis.chrome.tabs.get = origGet;
+  });
+  reply({
+    "Accessibility.getFullAXTree": () => ({
+      nodes: [
+        {
+          nodeId: "1",
+          ignored: false,
+          role: { value: "RootWebArea" },
+          name: { value: "Doc" },
+          backendDOMNodeId: 1,
+          childIds: ["2", "4"],
+        },
+        {
+          nodeId: "2",
+          ignored: false,
+          role: { value: "paragraph" },
+          backendDOMNodeId: 2,
+          childIds: ["3"],
+        },
+        {
+          nodeId: "3",
+          ignored: false,
+          role: { value: "StaticText" },
+          name: { value: "Row 0" },
+          backendDOMNodeId: 3,
+        },
+        {
+          nodeId: "4",
+          ignored: false,
+          role: { value: "listitem" },
+          childIds: ["5"],
+        },
+        {
+          nodeId: "5",
+          ignored: false,
+          role: { value: "StaticText" },
+          name: { value: "Item A" },
+          backendDOMNodeId: 5,
+        },
+      ],
+    }),
+  });
+  const snap = await f.run("task", "snapshot", { compact: true });
+  assert.equal(tabGets, 1, "snapshot reuses the tab already fetched by tabFor");
+  assert.equal(snap.truncated, false);
+  const lines = snap.tree.split("\n");
+  assert.equal(lines.length, 3);
+  assert.match(lines[1], /^  @e[0-9a-z]{3,}\.1 paragraph "Row 0"$/u);
+  assert.match(lines[2], /^  @e[0-9a-z]{3,}\.2 listitem "Item A"$/u);
+
+  const capped = await f.run("task", "snapshot", { compact: true, maxLines: 2 });
+  assert.equal(capped.truncated, true);
+  assert.equal(capped.tree.split("\n").length, 2);
+
+  await assert.rejects(f.run("task", "snapshot", { maxLines: 0 }), { code: "invalid_args" });
+  await assert.rejects(f.run("task", "snapshot", { maxChars: 100 }), { code: "invalid_args" });
+});
+
 test("Chrome same-document fragment navigate waits for the fragment update and preserves @e references", async (t) => {
   const f = await borrowFixture(t);
   await f.borrow("task");
@@ -2347,206 +2567,85 @@ test("Chrome batch wait idle follows tab switches inside the batch", async (t) =
   assert.ok(Date.now() - startedAt >= 100);
 });
 
-test("visiblePageText strips hidden CSS and ARIA traps without querying geometry on static blocks", async (t) => {
-  const { build } = await import("esbuild");
-  const built = await build({
-    entryPoints: ["extension/src/page-read.ts"],
-    bundle: true,
-    write: false,
-    format: "esm",
-  });
-  const { visiblePageText } = await import(
-    `data:text/javascript;base64,${Buffer.from(built.outputFiles[0].text).toString("base64")}`
-  );
-  let rectReads = 0;
-  const makeText = (value) => ({ nodeType: 3, nodeValue: value });
-  const makeEl = (
-    tag,
-    {
-      attrs = {},
-      style = {},
-      rect = { left: 10, top: 10, right: 210, bottom: 40, width: 200, height: 30 },
-      children = [],
-      shadowChildren = null,
-    } = {},
-  ) => ({
-    nodeType: 1,
-    tagName: tag.toUpperCase(),
-    hasAttribute: (k) => Object.hasOwn(attrs, k),
-    getAttribute: (k) => (Object.hasOwn(attrs, k) ? String(attrs[k]) : null),
-    getBoundingClientRect: () => {
-      rectReads++;
-      return rect;
-    },
-    childNodes: children,
-    children: children.filter((c) => c.nodeType === 1),
-    shadowRoot: shadowChildren ? { childNodes: shadowChildren } : null,
-    __style: {
-      display: "block",
-      visibility: "visible",
-      opacity: "1",
-      fontSize: "16px",
-      clipPath: "none",
-      clip: "auto",
-      overflowX: "visible",
-      overflowY: "visible",
-      position: "static",
-      contentVisibility: "visible",
-      ...style,
-    },
-  });
-
-  const prevGetComputedStyle = globalThis.getComputedStyle;
-  const prevDoc = globalThis.document;
-  globalThis.document = {};
-  globalThis.getComputedStyle = (el) => el.__style;
-  t.after(() => {
-    globalThis.getComputedStyle = prevGetComputedStyle;
-    globalThis.document = prevDoc;
-  });
-
-  const staticParagraphs = Array.from({ length: 50 }, (_, i) =>
-    makeEl("p", { children: [makeText(`Paragraph ${i}`)] }),
-  );
-  const body = makeEl("body", {
-    children: [
-      ...staticParagraphs,
-      makeEl("div", { style: { display: "none" }, children: [makeText("CANARY_NONE")] }),
-      makeEl("div", {
-        style: { visibility: "hidden" },
-        children: [
-          makeText("CANARY_HIDDEN"),
-          makeEl("span", {
-            style: { visibility: "visible", display: "inline" },
-            children: [makeText("Visible Child")],
-          }),
-        ],
-      }),
-      makeEl("div", { attrs: { "aria-hidden": "true" }, children: [makeText("CANARY_ARIA")] }),
-      makeEl("div", { style: { opacity: "0" }, children: [makeText("CANARY_OPACITY")] }),
-      makeEl("div", { style: { fontSize: "0px" }, children: [makeText("CANARY_ZERO_FONT")] }),
-      makeEl("span", {
-        style: { clipPath: "inset(50%)", display: "inline-block" },
-        children: [makeText("CANARY_CLIP_PATH")],
-      }),
-      makeEl("span", {
-        style: { overflowX: "hidden", overflowY: "hidden" },
-        rect: { left: 0, top: 0, right: 1, bottom: 1, width: 1, height: 1 },
-        children: [makeText("CANARY_1PX_OVERFLOW")],
-      }),
-      makeEl("div", {
-        style: { position: "absolute" },
-        rect: { left: -99999, top: 0, right: -99899, bottom: 20, width: 100, height: 20 },
-        children: [makeText("CANARY_OFFSCREEN")],
-      }),
-      makeEl("div", {
-        shadowChildren: [makeEl("p", { children: [makeText("Shadow Invoice 42")] })],
-      }),
-    ],
-  });
-
-  const extracted = visiblePageText(body);
-  assert.equal(rectReads, 3, "only clipped/positioned traps trigger getBoundingClientRect()");
-  assert.match(extracted, /Paragraph 49/u);
-  assert.match(extracted, /Visible Child/u);
-  assert.match(extracted, /Shadow Invoice 42/u);
-  for (const canary of [
-    "CANARY_NONE",
-    "CANARY_HIDDEN",
-    "CANARY_ARIA",
-    "CANARY_OPACITY",
-    "CANARY_ZERO_FONT",
-    "CANARY_CLIP_PATH",
-    "CANARY_1PX_OVERFLOW",
-    "CANARY_OFFSCREEN",
-  ]) {
-    assert.equal(extracted.includes(canary), false, `leaked ${canary}`);
-  }
-});
-
-test("compact snapshot folds single-StaticText leaf containers, enforces maxLines/maxChars, and reuses tab metadata", async (t) => {
+test("Chrome point retries transient covered elements within a short window", async (t) => {
   const f = await borrowFixture(t);
   await f.borrow("task");
-  let tabGets = 0;
-  const origGet = globalThis.chrome.tabs.get;
-  globalThis.chrome.tabs.get = async (id) => {
-    tabGets++;
-    return origGet(id);
-  };
+  const snap = await f.run("task", "snapshot", {});
+  const ref = snap.tree.match(/@e[a-z0-9]+\.\d+/u)[0];
+  let checks = 0;
   reply({
-    "Accessibility.getFullAXTree": () => ({
-      nodes: [
-        {
-          nodeId: "1",
-          ignored: false,
-          role: { value: "RootWebArea" },
-          name: { value: "Doc" },
-          backendDOMNodeId: 1,
-          childIds: ["2", "4"],
-        },
-        {
-          nodeId: "2",
-          ignored: false,
-          role: { value: "paragraph" },
-          backendDOMNodeId: 2,
-          childIds: ["3"],
-        },
-        {
-          nodeId: "3",
-          ignored: false,
-          role: { value: "StaticText" },
-          name: { value: "Row 0" },
-          backendDOMNodeId: 3,
-        },
-        {
-          nodeId: "4",
-          ignored: false,
-          role: { value: "listitem" },
-          backendDOMNodeId: 4,
-          childIds: ["5"],
-        },
-        {
-          nodeId: "5",
-          ignored: false,
-          role: { value: "StaticText" },
-          name: { value: "Item A" },
-          backendDOMNodeId: 5,
-        },
-      ],
-    }),
+    "Runtime.callFunctionOn": ({ functionDeclaration }) => {
+      if (functionDeclaration.includes("isConnected"))
+        return { result: { type: "boolean", value: true } };
+      checks++;
+      return {
+        result:
+          checks === 1 ? { type: "string", value: "covered" } : { type: "boolean", value: true },
+      };
+    },
+    "DOM.getContentQuads": () => ({ quads: [[10, 10, 30, 10, 30, 30, 10, 30]] }),
   });
-  const snap = await f.run("task", "snapshot", { compact: true });
-  assert.equal(tabGets, 1, "snapshot reuses the tab already fetched by tabFor");
-  assert.equal(snap.truncated, false);
-  const lines = snap.tree.split("\n");
-  assert.equal(lines.length, 3);
-  assert.match(lines[1], /^  @e[0-9a-z]{3,}\.1 paragraph "Row 0"$/u);
-  assert.match(lines[2], /^  @e[0-9a-z]{3,}\.2 listitem "Item A"$/u);
-
-  const capped = await f.run("task", "snapshot", { compact: true, maxLines: 2 });
-  assert.equal(capped.truncated, true);
-  assert.equal(capped.tree.split("\n").length, 2);
-
-  await assert.rejects(f.run("task", "snapshot", { maxLines: 0 }), { code: "invalid_args" });
-  await assert.rejects(f.run("task", "snapshot", { maxChars: 100 }), { code: "invalid_args" });
+  await f.run("task", "click", { selector: ref });
+  assert.equal(checks, 2);
+  assert.ok(f.calls.some((c) => c.method === "Input.dispatchMouseEvent"));
 });
 
-test("CSS fill and click resolve objectId directly without redundant DOM.describeNode or DOM.resolveNode hops", async (t) => {
+test("Chrome wait respects args.timeoutMs and supports args.ms", async (t) => {
+  const f = await borrowFixture(t);
+  await f.borrow("task");
+
+  // args.timeoutMs caps the wait step before a longer outer request deadline.
+  const { budget: longBudget } = deadlineBudget(t, 5000);
+  const startedAt = Date.now();
+  await assert.rejects(
+    f.m.execute(
+      { session: "task", action: "wait", args: { url: "*nomatch*", timeoutMs: 250 } },
+      longBudget,
+    ),
+    { code: "wait_timeout" },
+  );
+  assert.ok(Date.now() - startedAt < 1500);
+
+  // args.ms waits for the requested delay and rejects invalid combinations.
+  const delayStart = Date.now();
+  assert.deepEqual(await f.run("task", "wait", { ms: 60 }), { success: true });
+  assert.ok(Date.now() - delayStart >= 50);
+
+  await assert.rejects(f.run("task", "wait", { ms: 60, text: "ready" }), { code: "invalid_args" });
+  await assert.rejects(f.run("task", "wait", { ms: 0 }), { code: "invalid_args" });
+  const { budget: shortBudget } = deadlineBudget(t, 700);
+  await assert.rejects(
+    f.m.execute({ session: "task", action: "wait", args: { ms: 2000 } }, shortBudget),
+    { code: "wait_timeout" },
+  );
+});
+
+test("CSS fill and click resolve objectId directly and re-locate SPA re-mounts on covered retry", async (t) => {
   const f = await borrowFixture(t);
   await f.borrow("task");
   const seen = [];
+  let locateCount = 0;
   const origSend = globalThis.chrome.debugger.sendCommand;
+  t.after(() => {
+    if (globalThis.chrome?.debugger) globalThis.chrome.debugger.sendCommand = origSend;
+  });
   globalThis.chrome.debugger.sendCommand = async (source, method, params) => {
     seen.push(method);
-    if (method === "Runtime.evaluate") return { result: { type: "object", objectId: "css-obj-1" } };
+    if (method === "Runtime.evaluate") {
+      locateCount++;
+      return { result: { type: "object", objectId: `css-obj-${locateCount}` } };
+    }
     if (method === "Runtime.callFunctionOn") {
       if (params.functionDeclaration.includes("elementFromPoint")) {
+        if (params.objectId === "css-obj-3") {
+          return { result: { type: "string", value: "covered" } };
+        }
         return { result: { type: "boolean", value: true } };
       }
       return { result: { type: "object", value: { x: 10, y: 20, width: 100, height: 30 } } };
     }
     if (method === "DOM.getContentQuads") {
-      assert.equal(params.objectId, "css-obj-1");
+      assert.ok(params.objectId === "css-obj-2" || params.objectId === "css-obj-4");
       return { quads: [[10, 20, 110, 20, 110, 50, 10, 50]] };
     }
     return origSend(source, method, params);
@@ -2555,9 +2654,9 @@ test("CSS fill and click resolve objectId directly without redundant DOM.describ
   await f.run("task", "click", { selector: "#submit" });
   assert.equal(seen.includes("DOM.describeNode"), false, "CSS locator avoids DOM.describeNode");
   assert.equal(seen.includes("DOM.resolveNode"), false, "CSS locator avoids DOM.resolveNode");
-  assert.equal(
-    seen.filter((m) => m === "Runtime.evaluate").length,
-    2,
-    "one Runtime.evaluate locate for fill and one for click",
-  );
+  assert.equal(locateCount, 2, "one Runtime.evaluate locate for fill and one for uncovered click");
+
+  // Transient cover + SPA re-mount: attempt 1 gets css-obj-3 ('covered'), attempt 2 re-locates css-obj-4.
+  await f.run("task", "click", { selector: "#remount-btn" });
+  assert.equal(locateCount, 4, "covered retry re-resolves selector cleanly after SPA re-mount");
 });

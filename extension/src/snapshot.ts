@@ -102,6 +102,7 @@ export async function snapshot(
         .map((p) => `${p.name}=${String(p.value.value)}`)
         .join(" ") ?? "";
     let skipChildren = false;
+    let foldedBackendId: number | undefined;
     if (options.compact) {
       if (wrapperRoles.has(role) && !name && !n.value && !props) {
         for (const child of n.childIds ?? []) visit(child, depth, parentName);
@@ -119,6 +120,7 @@ export async function snapshot(
         ) {
           name = (only.name?.value ?? "").slice(0, 1000);
           skipChildren = true;
+          foldedBackendId = only.backendDOMNodeId;
         }
       }
     }
@@ -127,8 +129,9 @@ export async function snapshot(
         truncated = true;
         return;
       }
-      const ref = n.backendDOMNodeId ? `@e${generation}.${count}` : "";
-      if (ref && n.backendDOMNodeId) addRef(tabId, n.backendDOMNodeId, ref, scope);
+      const backendId = n.backendDOMNodeId ?? foldedBackendId;
+      const ref = backendId !== undefined ? `@e${generation}.${count}` : "";
+      if (ref && backendId !== undefined) addRef(tabId, backendId, ref, scope);
       const line = `${"  ".repeat(Math.min(depth, 20))}${ref} ${role}${name ? ` ${JSON.stringify(name)}` : ""}${n.value ? ` value=${JSON.stringify(n.value.value).slice(0, 1000)}` : ""}${props ? ` [${props}]` : ""}`;
       lines.push(line);
       size += line.length;

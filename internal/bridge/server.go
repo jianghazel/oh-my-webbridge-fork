@@ -272,14 +272,20 @@ func (s *Server) Handler() http.Handler {
 func jsonOut(w http.ResponseWriter, code int, v any) {
 	buf := jsonBufPool.Get().(*bytes.Buffer)
 	buf.Reset()
-	_ = json.NewEncoder(buf).Encode(v)
+	defer func() {
+		if buf.Cap() <= 64<<10 {
+			buf.Reset()
+			jsonBufPool.Put(buf)
+		}
+	}()
+	if err := json.NewEncoder(buf).Encode(v); err != nil {
+		http.Error(w, `{"error":{"code":"internal_error","message":"failed to encode JSON response"}}`, http.StatusInternalServerError)
+		return
+	}
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Content-Length", strconv.Itoa(buf.Len()))
 	w.WriteHeader(code)
 	_, _ = w.Write(buf.Bytes())
-	if buf.Cap() <= 64<<10 {
-		jsonBufPool.Put(buf)
-	}
 }
 func (s *Server) status(w http.ResponseWriter, r *http.Request) {
 	var mem runtime.MemStats
