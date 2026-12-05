@@ -11,6 +11,7 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
+from matplotlib.patches import Patch
 from PIL import Image
 
 PALETTE = {
@@ -1125,6 +1126,312 @@ def render_fig6_loop_coevolution(
     return out_path
 
 
+def render_fig7_loo_latency_and_throughput(
+    loo: dict[str, Any],
+    out_dir: Path,
+) -> Path:
+    variants = list(reversed(loo["variants"]))
+    labels = [v["pr"] for v in variants]
+    y = np.arange(len(variants))
+
+    fig, (ax1, ax2) = plt.subplots(
+        1,
+        2,
+        figsize=(14.2, 6.1),
+        gridspec_kw={"width_ratios": [1.14, 1.04]},
+    )
+    fig.suptitle(
+        f"3-Round Leave-One-Out (LOO) PR Ablation: Latency & Concurrency ({loo['totalBrowserRuns']} Isolated Runs)",
+        fontsize=12.6,
+        fontweight="bold",
+        color=PALETTE["dark"],
+        y=0.98,
+    )
+
+    h = 0.25
+    eval_p50 = [float(v["eval"]["p50Ms"]) for v in variants]
+    form_css = [float(v["formCss"]["p50Ms"]) for v in variants]
+    form_ref = [float(v["formRef"]["p50Ms"]) for v in variants]
+
+    ax1.barh(
+        y + h,
+        form_css,
+        height=h,
+        color=PALETTE["warn"],
+        label="CSS form fill+click p50 (ms)",
+        zorder=3,
+    )
+    ax1.barh(
+        y,
+        form_ref,
+        height=h,
+        color=PALETTE["peer"],
+        label="@e ref form fill+click p50 (ms)",
+        zorder=3,
+    )
+    ax1.barh(
+        y - h,
+        eval_p50,
+        height=h,
+        color=PALETTE["omw"],
+        label="Eval p50 (ms, N=120 pooled)",
+        zorder=4,
+    )
+
+    for idx, v in enumerate(variants):
+        vid = v["id"]
+        fc = form_css[idx]
+        fr = form_ref[idx]
+        ep = eval_p50[idx]
+        note = ""
+        if vid == "no_103":
+            note = " (+33% CSS / +35% @e)"
+        elif vid == "no_102":
+            note = f" (Eval {ep:.2f}ms, +49%)"
+        elif vid == "baseline":
+            note = f" (Eval {ep:.2f}ms, +45%)"
+        elif vid == "full":
+            note = f" (Eval {ep:.2f}ms)"
+        ax1.text(
+            max(fc, fr) + 0.4,
+            y[idx],
+            f"{fc:.1f} / {fr:.1f} ms{note}",
+            va="center",
+            fontsize=7.6,
+            fontweight="bold" if vid in ("full", "no_103", "no_102") else "normal",
+            color=PALETTE["danger"]
+            if vid in ("no_103", "no_102", "baseline")
+            else PALETTE["dark"],
+        )
+
+    ax1.set_yticks(y)
+    ax1.set_yticklabels(labels, fontweight="bold")
+    ax1.set_xlim(0, max(form_css) * 1.68)
+    ax1.set_xlabel("Median Action Latency (ms - lower is faster)")
+    ax1.set_title("A. Leave-One-Out Action Latency (CSS Form, @e Form & Eval)")
+    ax1.legend(
+        loc="upper center",
+        bbox_to_anchor=(0.5, -0.14),
+        ncol=2,
+        fontsize=7.6,
+    )
+    clean_axes(ax1, "x")
+
+    c16 = [float(v["c16RpsMedian"]) for v in variants]
+    c32 = [float(v["c32RpsMedian"]) for v in variants]
+    bh = 0.33
+    ax2.barh(
+        y + bh / 2,
+        c32,
+        height=bh,
+        color=[
+            PALETTE["danger"] if v["id"] in ("no_102", "baseline") else PALETTE["omw"]
+            for v in variants
+        ],
+        zorder=4,
+    )
+    ax2.barh(
+        y - bh / 2,
+        c16,
+        height=bh,
+        color=PALETTE["mcp"],
+        alpha=0.85,
+        zorder=3,
+    )
+    for idx, v in enumerate(variants):
+        vid = v["id"]
+        top_rps = max(c16[idx], c32[idx])
+        tag = f"c32 {c32[idx]:.0f} / c16 {c16[idx]:.0f} rps"
+        if vid == "no_102":
+            tag += " (-43%)"
+        elif vid == "no_103":
+            tag += " (-12%)"
+        elif vid == "no_104":
+            tag += " (-6%)"
+        ax2.text(
+            top_rps + 14,
+            y[idx],
+            tag,
+            va="center",
+            fontsize=7.6,
+            fontweight="bold" if vid in ("full", "no_102") else "normal",
+            color=PALETTE["danger"]
+            if vid in ("no_102", "baseline")
+            else PALETTE["dark"],
+        )
+
+    ax2.set_yticks(y)
+    ax2.set_yticklabels(labels, fontweight="bold")
+    ax2.set_xlim(0, max(max(c32), max(c16)) * 1.52)
+    ax2.set_xlabel("Concurrent Evaluate Throughput (req/s - higher is faster)")
+    ax2.set_title("B. Leave-One-Out Burst Throughput (w/o #102 Drops 43%)")
+    ax2.legend(
+        handles=[
+            Patch(facecolor=PALETTE["omw"], label="c32 throughput (req/s)"),
+            Patch(facecolor=PALETTE["mcp"], alpha=0.85, label="c16 throughput (req/s)"),
+            Patch(facecolor=PALETTE["danger"], label="c32 regressed w/o #102"),
+        ],
+        loc="upper center",
+        bbox_to_anchor=(0.5, -0.14),
+        ncol=2,
+        fontsize=7.6,
+    )
+    clean_axes(ax2, "x")
+
+    fig.tight_layout(rect=(0, 0.05, 1, 0.94))
+    out_path = out_dir / "omw_fig7_loo_latency_and_throughput.png"
+    fig.savefig(out_path, dpi=300)
+    plt.close(fig)
+    return out_path
+
+
+def render_fig8_loo_memory_tokens_and_security(
+    loo: dict[str, Any],
+    out_dir: Path,
+) -> Path:
+    variants = list(reversed(loo["variants"]))
+    labels = [v["pr"] for v in variants]
+    y = np.arange(len(variants))
+
+    fig, (ax1, ax2) = plt.subplots(
+        1,
+        2,
+        figsize=(14.2, 6.1),
+        gridspec_kw={"width_ratios": [1.08, 1.14]},
+    )
+    fig.suptitle(
+        "3-Round Leave-One-Out (LOO) PR Ablation: Memory Footprint, Token Budget & Canary Defense",
+        fontsize=12.5,
+        fontweight="bold",
+        color=PALETTE["dark"],
+        y=0.98,
+    )
+
+    pss = [float(v["daemonPeakPssMiBMedian"]) for v in variants]
+    heap_mib = [float(v["jsHeapDeltaKiBMedian"]) / 1024.0 for v in variants]
+    bh = 0.33
+    ax1.barh(
+        y + bh / 2,
+        pss,
+        height=bh,
+        color=[
+            PALETTE["danger"]
+            if v["id"] in ("no_104", "baseline")
+            else PALETTE["purple"]
+            for v in variants
+        ],
+        zorder=4,
+    )
+    ax1.barh(
+        y - bh / 2,
+        heap_mib,
+        height=bh,
+        color=[
+            PALETTE["warn"] if v["id"] in ("no_102", "baseline") else PALETTE["mcp"]
+            for v in variants
+        ],
+        zorder=3,
+    )
+    for idx, v in enumerate(variants):
+        vid = v["id"]
+        note = f"PSS {pss[idx]:.2f}M / Heap +{heap_mib[idx]:.2f}M"
+        if vid == "no_104":
+            note += " (+3.0M PSS)"
+        elif vid == "no_102":
+            note += " (+77% heap)"
+        ax1.text(
+            max(pss[idx], heap_mib[idx]) + 0.35,
+            y[idx],
+            note,
+            va="center",
+            fontsize=7.5,
+            fontweight="bold" if vid in ("full", "no_104", "no_102") else "normal",
+            color=PALETTE["danger"]
+            if vid in ("no_104", "no_102", "baseline")
+            else PALETTE["dark"],
+        )
+
+    ax1.set_yticks(y)
+    ax1.set_yticklabels(labels, fontweight="bold")
+    ax1.set_xlim(0, max(pss) * 1.72)
+    ax1.set_xlabel("Memory Footprint / Heap Churn (MiB - lower is leaner)")
+    ax1.set_title("A. Daemon PSS (#104) & Page V8 Heap Churn (#102)")
+    ax1.legend(
+        handles=[
+            Patch(facecolor=PALETTE["purple"], label="Daemon peak PSS (MiB)"),
+            Patch(facecolor=PALETTE["mcp"], label="Page V8 heap delta (MiB)"),
+            Patch(facecolor=PALETTE["danger"], label="Regressed PSS (w/o #104)"),
+            Patch(facecolor=PALETTE["warn"], label="Regressed heap (w/o #102)"),
+        ],
+        loc="upper center",
+        bbox_to_anchor=(0.5, -0.14),
+        ncol=2,
+        fontsize=7.5,
+    )
+    clean_axes(ax1, "x")
+
+    dense_k = [float(v["denseSnapshotTokens"]) / 1000.0 for v in variants]
+    canary_pct = [float(v["canaryExposurePct"]) for v in variants]
+    ax2.barh(
+        y + bh / 2,
+        dense_k,
+        height=bh,
+        color=[
+            PALETTE["warn"] if v["id"] in ("no_101", "baseline") else PALETTE["omw"]
+            for v in variants
+        ],
+        zorder=4,
+    )
+    ax2.barh(
+        y - bh / 2,
+        canary_pct,
+        height=bh,
+        color=[PALETTE["danger"] if c > 0 else PALETTE["mcp"] for c in canary_pct],
+        zorder=3,
+    )
+    for idx, v in enumerate(variants):
+        vid = v["id"]
+        rec = float(v["denseRecallPct"])
+        cp = canary_pct[idx]
+        dk = dense_k[idx]
+        tag = f"{dk:.1f}k tok ({rec:.1f}% rec) | {cp:.0f}% leak"
+        ax2.text(
+            max(dk, cp) + 1.2,
+            y[idx],
+            tag,
+            va="center",
+            fontsize=7.5,
+            fontweight="bold" if vid in ("full", "no_100", "no_101") else "normal",
+            color=PALETTE["danger"] if cp > 0 or rec < 100 else PALETTE["dark"],
+        )
+
+    ax2.set_yticks(y)
+    ax2.set_yticklabels(labels, fontweight="bold")
+    ax2.set_xlim(0, max(max(dense_k), max(canary_pct)) * 1.66)
+    ax2.set_xlabel("Wire Tokens (thousands) & Adversarial Canary Leak Rate (%)")
+    ax2.set_title("B. Dense Token Budget (#101) & Injection Closure (#100)")
+    ax2.legend(
+        handles=[
+            Patch(facecolor=PALETTE["omw"], label="Dense 2k snapshot tokens (k)"),
+            Patch(facecolor=PALETTE["warn"], label="Unfolded tokens (w/o #101)"),
+            Patch(
+                facecolor=PALETTE["danger"], label="read_page canary leak % (8 traps)"
+            ),
+        ],
+        loc="upper center",
+        bbox_to_anchor=(0.5, -0.14),
+        ncol=2,
+        fontsize=7.5,
+    )
+    clean_axes(ax2, "x")
+
+    fig.tight_layout(rect=(0, 0.05, 1, 0.94))
+    out_path = out_dir / "omw_fig8_loo_memory_tokens_and_security.png"
+    fig.savefig(out_path, dpi=300)
+    plt.close(fig)
+    return out_path
+
+
 def build_contact_sheet(paths: list[Path], dest: Path) -> None:
     imgs = [Image.open(p).convert("RGB") for p in paths]
     w = max(im.width for im in imgs)
@@ -1182,6 +1489,10 @@ def main() -> int:
         loop_history = json.loads(args.loop_history.read_text(encoding="utf-8"))
         if loop_history:
             outputs.append(render_fig6_loop_coevolution(loop_history, args.output_dir))
+    loo = ablation.get("prLeaveOneOutAblation")
+    if isinstance(loo, dict) and loo.get("variants"):
+        outputs.append(render_fig7_loo_latency_and_throughput(loo, args.output_dir))
+        outputs.append(render_fig8_loo_memory_tokens_and_security(loo, args.output_dir))
     if args.contact_sheet is not None:
         build_contact_sheet(outputs, args.contact_sheet)
     print(json.dumps([str(p) for p in outputs], indent=2))

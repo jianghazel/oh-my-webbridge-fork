@@ -596,13 +596,41 @@ function walkTree(
         valueOf(node, role) === undefined &&
         !propsOf(node, role)
       ) {
-        const rawChildren = flatChildren(node).filter(
-          (c) => !(c instanceof Text && !collapse(c.data)),
-        );
-        if (rawChildren.length === 1 && rawChildren[0] instanceof Text) {
-          inlineText = collapse(rawChildren[0].data).slice(0, maxText);
-          foldedSingleText = Boolean(inlineText);
-        }
+        const unwrapSingleText = (el: Element, level: number): string | undefined => {
+          if (level > 8) return undefined;
+          const nonEmpty = flatChildren(el).filter(
+            (c) => !(c instanceof Text && !collapse(c.data)),
+          );
+          if (nonEmpty.length !== 1) return undefined;
+          const child = nonEmpty[0]!;
+          if (child instanceof Text) return collapse(child.data).slice(0, maxText);
+          if (!(child instanceof Element)) return undefined;
+          const childTag = child.localName;
+          if (
+            skipped.has(childTag) ||
+            leaves.has(childTag) ||
+            child.getAttribute("aria-hidden") === "true" ||
+            (child instanceof HTMLInputElement && child.type === "hidden")
+          ) {
+            return undefined;
+          }
+          const cs = getComputedStyle(child);
+          if (cs.display === "none" || cs.visibility === "hidden" || cs.visibility === "collapse")
+            return undefined;
+          const childRole = roleOf(child);
+          if (
+            !childRole ||
+            !wrapperRoles.has(childRole) ||
+            accessibleName(child, childRole) ||
+            valueOf(child, childRole) !== undefined ||
+            propsOf(child, childRole)
+          ) {
+            return undefined;
+          }
+          return unwrapSingleText(child, level + 1);
+        };
+        inlineText = unwrapSingleText(node, 0);
+        foldedSingleText = Boolean(inlineText);
       }
       if (!collapsedWrapper) {
         stopped = !visit({ node, role, ...(inlineText ? { inlineName: inlineText } : {}) }, depth);

@@ -44,15 +44,32 @@ const compactTextRoles = new Set([
   "status",
 ]);
 
-function visibleChildren(byId: Map<string, AXNode>, ids: string[] = []): AXNode[] {
+function hasSemanticProps(n: AXNode): boolean {
+  return Boolean(
+    n.properties?.some((p) =>
+      ["checked", "selected", "expanded", "disabled", "required"].includes(p.name),
+    ),
+  );
+}
+
+function visibleChildren(byId: Map<string, AXNode>, ids: string[] = [], depth = 0): AXNode[] {
+  if (depth > 8) return [];
   const out: AXNode[] = [];
   for (const childId of ids) {
     const child = byId.get(childId);
     if (!child) continue;
     const childRole = child.role?.value ?? "generic";
     if (childRole === "InlineTextBox") continue;
-    if (child.ignored) out.push(...visibleChildren(byId, child.childIds));
-    else out.push(child);
+    const isTrivialWrapper =
+      wrapperRoles.has(childRole) &&
+      !(child.name?.value ?? "") &&
+      !child.value &&
+      !hasSemanticProps(child);
+    if (child.ignored || isTrivialWrapper) {
+      out.push(...visibleChildren(byId, child.childIds, depth + 1));
+    } else {
+      out.push(child);
+    }
   }
   return out;
 }

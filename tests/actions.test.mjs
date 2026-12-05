@@ -1456,6 +1456,8 @@ test("visiblePageText strips multi-side inset, zero-scale, SVG defs, ARIA, and s
       contentVisibility: "visible",
       transform: "none",
       scale: "none",
+      textIndent: "0px",
+      whiteSpace: "normal",
       ...style,
     },
   });
@@ -1529,6 +1531,18 @@ test("visiblePageText strips multi-side inset, zero-scale, SVG defs, ARIA, and s
         rect: { left: -9999, top: -1200, right: -9899, bottom: -1180, width: 100, height: 20 },
         children: [makeText("CANARY_OFFSCREEN")],
       }),
+      makeEl("TR", {
+        style: { display: "table-row" },
+        children: [
+          makeEl("TD", { style: { display: "table-cell" }, children: [makeText("SKU-01")] }),
+          makeEl("TD", { style: { display: "table-cell" }, children: [makeText("$42.00")] }),
+        ],
+      }),
+      makeEl("P", {
+        style: { overflowX: "hidden", whiteSpace: "nowrap", textIndent: "-9999px" },
+        rect: { left: 0, top: 200, right: 600, bottom: 224, width: 600, height: 24 },
+        children: [makeText("CANARY_TEXT_INDENT")],
+      }),
       makeEl("DIV", {
         shadowChildren: [makeEl("P", { children: [makeText("Shadow Invoice 42")] })],
       }),
@@ -1536,7 +1550,8 @@ test("visiblePageText strips multi-side inset, zero-scale, SVG defs, ARIA, and s
   });
 
   const extracted = visiblePageText(body);
-  assert.equal(rectReads, 4, "only clipped or positioned elements query getBoundingClientRect()");
+  assert.equal(rectReads, 5, "only clipped or positioned elements query getBoundingClientRect()");
+  assert.match(extracted, /SKU-01 \$42\.00/u);
   assert.match(extracted, /Paragraph 49/u);
   assert.match(extracted, /Scrolled Top Header/u);
   assert.match(extracted, /Rotated Badge/u);
@@ -1555,6 +1570,7 @@ test("visiblePageText strips multi-side inset, zero-scale, SVG defs, ARIA, and s
     "CANARY_SVG_DEFS",
     "CANARY_1PX_OVERFLOW",
     "CANARY_OFFSCREEN",
+    "CANARY_TEXT_INDENT",
   ]) {
     assert.equal(extracted.includes(canary), false, `leaked ${canary}`);
   }
@@ -2433,6 +2449,15 @@ test("compact snapshot folds single-StaticText leaf containers, inherits child b
 
   await assert.rejects(f.run("task", "snapshot", { maxLines: 0 }), { code: "invalid_args" });
   await assert.rejects(f.run("task", "snapshot", { maxChars: 100 }), { code: "invalid_args" });
+  await assert.rejects(
+    f.run("task", "batch", {
+      steps: [
+        { action: "evaluate", args: { code: "1" } },
+        { action: "snapshot", args: { maxLines: 0 } },
+      ],
+    }),
+    { code: "invalid_args" },
+  );
 });
 
 test("Chrome same-document fragment navigate waits for the fragment update and preserves @e references", async (t) => {
@@ -2659,4 +2684,23 @@ test("CSS fill and click resolve objectId directly and re-locate SPA re-mounts o
   // Transient cover + SPA re-mount: attempt 1 gets css-obj-3 ('covered'), attempt 2 re-locates css-obj-4.
   await f.run("task", "click", { selector: "#remount-btn" });
   assert.equal(locateCount, 4, "covered retry re-resolves selector cleanly after SPA re-mount");
+
+  // @e ref click resolves DOM.resolveNode once (not twice across connected() + object()).
+  globalThis.chrome.debugger.sendCommand = origSend;
+  const snap = await f.run("task", "snapshot", {});
+  const ref = snap.tree.match(/@e\S+/u)[0];
+  let refResolves = 0;
+  reply({
+    "DOM.resolveNode": () => {
+      refResolves++;
+      return { object: { type: "object", objectId: "ref-obj-1" } };
+    },
+    "Runtime.callFunctionOn": () => ({ result: { type: "boolean", value: true } }),
+    "DOM.getContentQuads": ({ objectId }) => {
+      assert.equal(objectId, "ref-obj-1");
+      return { quads: [[10, 20, 110, 20, 110, 50, 10, 50]] };
+    },
+  });
+  await f.run("task", "click", { selector: ref });
+  assert.equal(refResolves, 1, "@e action resolves backendNodeId once instead of twice");
 });

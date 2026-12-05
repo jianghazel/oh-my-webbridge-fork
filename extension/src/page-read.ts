@@ -3,7 +3,7 @@ import { fail, type Args } from "./protocol.js";
 export function readRange(args: Args): [number, number] {
   const { offset = 0, pageSize = 192_000 } = args;
   if (!Number.isSafeInteger(offset) || offset < 0)
-    fail("invalid_args", "offset must be a non-negative integer");
+    fail("invalid_args", "offset must be a non-negative safe integer");
   if (!Number.isSafeInteger(pageSize) || pageSize < 2 || pageSize > 192_000)
     fail("invalid_args", "pageSize must be an integer from 2 to 192000");
   return [offset, pageSize];
@@ -11,9 +11,9 @@ export function readRange(args: Args): [number, number] {
 
 // Serialized into Chrome's execution context and called directly in Firefox's
 // isolated page world. Walks rendered DOM and open shadow roots while skipping
-// aria-hidden, zero-opacity, zero-font, zero-scale, clipped, and off-screen
-// trap subtrees. Queries getBoundingClientRect() only when CSS clipping or
-// absolute/fixed positioning is active.
+// aria-hidden, zero-opacity, zero-font, zero-scale, clipped, text-indented, and
+// off-screen trap subtrees. Queries getBoundingClientRect() only when CSS
+// clipping or absolute/fixed positioning is active.
 export function visiblePageText(root: HTMLElement | null): string {
   if (!root) return "";
   if (typeof getComputedStyle !== "function" || typeof document === "undefined") {
@@ -96,6 +96,7 @@ export function visiblePageText(root: HTMLElement | null): string {
   };
   const isClippedOut = (
     style: CSSStyleDeclaration,
+    clipsX: boolean,
     clipsOverflow: boolean,
     position: string,
     rect: DOMRect,
@@ -114,6 +115,12 @@ export function visiblePageText(root: HTMLElement | null): string {
     if (/^rect\(\s*0(?:px)?[\s,]+0(?:px)?[\s,]+0(?:px)?[\s,]+0(?:px)?\s*\)/iu.test(legacyClip))
       return true;
     if (clipsOverflow && (rect.width <= 1 || rect.height <= 1)) return true;
+    if (clipsX && (style.whiteSpace || "").startsWith("nowrap")) {
+      const indentPx = Number.parseFloat(style.textIndent || "0");
+      if (Number.isFinite(indentPx) && indentPx < 0 && -indentPx >= Math.max(100, rect.width)) {
+        return true;
+      }
+    }
     if (position === "fixed" && (rect.right <= 0 || rect.bottom <= 0)) return true;
     if (position === "absolute") {
       const sx = typeof window !== "undefined" ? window.scrollX || 0 : 0;
@@ -151,11 +158,8 @@ export function visiblePageText(root: HTMLElement | null): string {
     if (Number.parseFloat(style.opacity || "1") === 0) return;
     if (isZeroScaleTransform(style)) return;
 
-    const clipsOverflow =
-      style.overflowX === "hidden" ||
-      style.overflowX === "clip" ||
-      style.overflowY === "hidden" ||
-      style.overflowY === "clip";
+    const clipsX = style.overflowX === "hidden" || style.overflowX === "clip";
+    const clipsOverflow = clipsX || style.overflowY === "hidden" || style.overflowY === "clip";
     const position = style.position || "static";
     const positioned = position === "absolute" || position === "fixed";
     const hasClipRule =
@@ -163,7 +167,7 @@ export function visiblePageText(root: HTMLElement | null): string {
       (Boolean(style.clip) && style.clip !== "auto");
     if (
       (clipsOverflow || positioned || hasClipRule) &&
-      isClippedOut(style, clipsOverflow, position, el.getBoundingClientRect())
+      isClippedOut(style, clipsX, clipsOverflow, position, el.getBoundingClientRect())
     ) {
       return;
     }
@@ -171,7 +175,9 @@ export function visiblePageText(root: HTMLElement | null): string {
     const shown = style.visibility !== "hidden" && style.visibility !== "collapse";
     const fontPx = Number.parseFloat(style.fontSize || "16");
     const fontVisible = !Number.isFinite(fontPx) || fontPx > 0;
-    const isBlock = !style.display.startsWith("inline") && style.display !== "contents";
+    const isTableCell = style.display === "table-cell";
+    const isBlock =
+      !isTableCell && !style.display.startsWith("inline") && style.display !== "contents";
     if (isBlock && shown && fontVisible) chunks.push("\n");
 
     if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") {
@@ -192,7 +198,8 @@ export function visiblePageText(root: HTMLElement | null): string {
       children = el.childNodes;
     }
     for (const child of children) walk(child, shown, fontVisible);
-    if (isBlock && shown && fontVisible) chunks.push("\n");
+    if (isTableCell && shown && fontVisible) chunks.push(" ");
+    else if (isBlock && shown && fontVisible) chunks.push("\n");
   };
   walk(root, true, true);
   return chunks
