@@ -187,8 +187,12 @@ export function batchSteps(steps: Args["steps"]): NonNullable<Args["steps"]> {
           stringArg(args.from, "from");
           stringArg(args.to, "to");
           break;
+        case "snapshot":
+          snapshotLimits(args);
+          break;
         case "find":
           stringArg(args.query, "query");
+          snapshotLimits(args);
           break;
         case "send_keys":
           stringArg(args.keys ?? args.key, "keys");

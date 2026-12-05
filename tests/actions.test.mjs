@@ -2282,6 +2282,15 @@ test("compact snapshot folds single-StaticText leaf containers, inherits child b
 
   await assert.rejects(f.run("task", "snapshot", { maxLines: 0 }), { code: "invalid_args" });
   await assert.rejects(f.run("task", "snapshot", { maxChars: 100 }), { code: "invalid_args" });
+  await assert.rejects(
+    f.run("task", "batch", {
+      steps: [
+        { action: "evaluate", args: { code: "1" } },
+        { action: "snapshot", args: { maxLines: 0 } },
+      ],
+    }),
+    { code: "invalid_args" },
+  );
 });
 
 test("Chrome same-document fragment navigate waits for the fragment update and preserves @e references", async (t) => {
