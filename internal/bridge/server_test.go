@@ -1025,4 +1025,20 @@ func TestValidSessionParityAndJsonOutContentLength(t *testing.T) {
 	if got := recLarge.Header().Get("Content-Length"); got != fmt.Sprintf("%d", recLarge.Body.Len()) {
 		t.Fatalf("large Content-Length = %q, body len = %d", got, recLarge.Body.Len())
 	}
+
+	recErr := httptest.NewRecorder()
+	jsonOut(recErr, 200, map[string]any{"bad": make(chan int)})
+	if recErr.Code != http.StatusInternalServerError {
+		t.Fatalf("encode error status = %d, want 500", recErr.Code)
+	}
+	if got := recErr.Header().Get("Content-Type"); got != "application/json" {
+		t.Fatalf("encode error Content-Type = %q, want application/json", got)
+	}
+	if got := recErr.Header().Get("Content-Length"); got != fmt.Sprintf("%d", recErr.Body.Len()) {
+		t.Fatalf("encode error Content-Length = %q, body len = %d", got, recErr.Body.Len())
+	}
+	var errReply Reply
+	if err := json.Unmarshal(recErr.Body.Bytes(), &errReply); err != nil || errReply.Error == nil || errReply.Error.Code != "internal_error" {
+		t.Fatalf("encode error body = %q, err = %v", recErr.Body.String(), err)
+	}
 }
