@@ -43,7 +43,7 @@ export function visiblePageText(root: HTMLElement | null): string {
   ]);
   const isZeroScaleTransform = (style: CSSStyleDeclaration): boolean => {
     const scaleProp = style.scale || "none";
-    if (scaleProp !== "none" && /(?:^|\s)0(?:%|px)?(?:\s|$)/u.test(scaleProp)) return true;
+    if (scaleProp !== "none" && /(?:^|\s)0(?:\.0+)?(?:%|px)?(?:\s|$)/u.test(scaleProp)) return true;
     const transform = style.transform || "none";
     if (transform === "none") return false;
     const m2d = /^matrix\(\s*([^)]+)\)/iu.exec(transform);
@@ -123,6 +123,7 @@ export function visiblePageText(root: HTMLElement | null): string {
     }
     if (position === "fixed" && (rect.right <= 0 || rect.bottom <= 0)) return true;
     if (position === "absolute") {
+      // Compensates for document scroll only (not nested overflow:auto containers).
       const sx = typeof window !== "undefined" ? window.scrollX || 0 : 0;
       const sy = typeof window !== "undefined" ? window.scrollY || 0 : 0;
       if (rect.right + sx <= 0 || rect.bottom + sy <= 0) return true;
