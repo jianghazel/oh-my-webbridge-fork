@@ -287,10 +287,45 @@ func jsonOut(w http.ResponseWriter, code int, v any) {
 	w.WriteHeader(code)
 	_, _ = w.Write(buf.Bytes())
 }
+
+type statusMemory struct {
+	Goroutines     int    `json:"goroutines"`
+	HeapAllocBytes uint64 `json:"heap_alloc_bytes"`
+	HeapSysBytes   uint64 `json:"heap_sys_bytes"`
+	PeakRSSBytes   int64  `json:"peak_rss_bytes"`
+}
+
+type statusReply struct {
+	Browsers           any          `json:"browsers"`
+	ExtensionConnected bool         `json:"extension_connected"`
+	Inflight           int          `json:"inflight"`
+	Memory             statusMemory `json:"memory"`
+	NativeCDP          bool         `json:"native_cdp"`
+	Protocol           int          `json:"protocol"`
+	Running            bool         `json:"running"`
+	UptimeSeconds      int          `json:"uptime_seconds"`
+	Version            string       `json:"version"`
+}
+
 func (s *Server) status(w http.ResponseWriter, r *http.Request) {
 	var mem runtime.MemStats
 	runtime.ReadMemStats(&mem)
-	jsonOut(w, 200, map[string]any{"running": true, "version": Version, "protocol": Protocol, "extension_connected": s.Hub.Connected(), "browsers": s.Hub.Browsers(), "inflight": s.Hub.Inflight(), "uptime_seconds": int(time.Since(s.Started).Seconds()), "native_cdp": s.Config.CDP != "", "memory": map[string]any{"heap_alloc_bytes": mem.HeapAlloc, "heap_sys_bytes": mem.HeapSys, "peak_rss_bytes": peakRSS(), "goroutines": runtime.NumGoroutine()}})
+	jsonOut(w, 200, statusReply{
+		Browsers:           s.Hub.Browsers(),
+		ExtensionConnected: s.Hub.Connected(),
+		Inflight:           s.Hub.Inflight(),
+		Memory: statusMemory{
+			Goroutines:     runtime.NumGoroutine(),
+			HeapAllocBytes: mem.HeapAlloc,
+			HeapSysBytes:   mem.HeapSys,
+			PeakRSSBytes:   peakRSS(),
+		},
+		NativeCDP:     s.Config.CDP != "",
+		Protocol:      Protocol,
+		Running:       true,
+		UptimeSeconds: int(time.Since(s.Started).Seconds()),
+		Version:       Version,
+	})
 }
 
 // commandBody is the body of POST /command. Its timeoutMs hides the one of

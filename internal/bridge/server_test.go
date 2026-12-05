@@ -1018,4 +1018,11 @@ func TestValidSessionParityAndJsonOutContentLength(t *testing.T) {
 		}(g)
 	}
 	wg.Wait()
+
+	largePayload := strings.Repeat("x", 80<<10)
+	recLarge := httptest.NewRecorder()
+	jsonOut(recLarge, 200, Reply{ID: "large", Result: json.RawMessage(fmt.Sprintf(`{"blob":%q}`, largePayload))})
+	if got := recLarge.Header().Get("Content-Length"); got != fmt.Sprintf("%d", recLarge.Body.Len()) {
+		t.Fatalf("large Content-Length = %q, body len = %d", got, recLarge.Body.Len())
+	}
 }
