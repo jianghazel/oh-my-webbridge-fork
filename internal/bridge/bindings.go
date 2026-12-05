@@ -54,7 +54,7 @@ func readBindings(path string) (map[string]string, error) {
 	}
 	counts := map[string]int{}
 	for session, browser := range record.Bindings {
-		if !sessionPattern.MatchString(session) {
+		if !validSession(session) {
 			return nil, fmt.Errorf("invalid session name %q", session)
 		}
 		if browser != Chrome && browser != Firefox {
