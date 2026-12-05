@@ -49,6 +49,7 @@ const capturing = new Map<number, number>();
 let painter: Painter | undefined;
 let enabled = true;
 let lastPublished = "";
+let nextPaintGen = 0;
 
 // Element actions and the label shown above their target.
 const labels: Record<string, MessageKey> = {
@@ -81,7 +82,7 @@ function state(tab: Tab, extra: Partial<Drawn> = {}): Drawn {
 }
 
 function invalidateCache(tab: Tab): void {
-  tab.paintGen++;
+  tab.paintGen = ++nextPaintGen;
   tab.pendingKey = undefined;
   tab.lastKey = undefined;
   tab.lastPaintAt = undefined;
@@ -96,7 +97,8 @@ function visualKey(tabId: number, value: Drawn): string {
 async function paint(tabId: number, value: Drawn, key?: string): Promise<void> {
   if (!painter) return;
   const tab = tabs.get(tabId);
-  const gen = tab ? ++tab.paintGen : 0;
+  const gen = ++nextPaintGen;
+  if (tab) tab.paintGen = gen;
   if (tab) tab.pendingKey = key;
   try {
     favicon ??= loadFavicon().catch((err) => {
@@ -169,7 +171,8 @@ function sync(): void {
   for (const [tabId, owner] of current) {
     const tab = tabs.get(tabId);
     if (tab && tab.session === owner.session) continue;
-    tabs.set(tabId, { ...owner, busy: 0, painted: false, paintGen: 0 });
+    clearTimeout(tab?.settle);
+    tabs.set(tabId, { ...owner, busy: 0, painted: false, paintGen: ++nextPaintGen });
     refresh(tabId, true);
   }
   publish();
